@@ -153,18 +153,42 @@ pub fn extract_isosurface(
     opts: IsosurfaceOptions,
 ) -> Result<(MeshData, IsosurfaceStats)> {
     let stride = opts.stride.max(1);
+    let xy_spacing = (vol.spacing[0] + vol.spacing[1]) * 0.5;
+    // Automatically upsample anisotropic Z slices (e.g. 2.5mm/5mm CT) so the extracted
+    // Surface Nets mesh is isotropic and free of horizontal staircase terraces!
+    let z_subdiv: usize = if vol.spacing[2] > xy_spacing * 1.35 {
+        ((vol.spacing[2] / xy_spacing).round() as usize).clamp(1, 4)
+    } else {
+        1
+    };
+
     let sx = (vol.nx + stride - 1) / stride;
     let sy = (vol.ny + stride - 1) / stride;
-    let sz = (vol.nz + stride - 1) / stride;
+    let base_sz = (vol.nz + stride - 1) / stride;
+    let sz = if base_sz > 1 {
+        (base_sz - 1) * z_subdiv + 1
+    } else {
+        base_sz
+    };
     if sx < 2 || sy < 2 || sz < 2 {
         bail!("Volume dimensions ({sx}x{sy}x{sz} at stride {stride}) too small for isosurface extraction");
     }
 
+    let z_step_vox = (stride as f32) / (z_subdiv as f32);
     let sample = |gx: usize, gy: usize, gz: usize| -> f32 {
-        let vx = (gx * stride).min(vol.nx - 1);
-        let vy = (gy * stride).min(vol.ny - 1);
-        let vz = (gz * stride).min(vol.nz - 1);
-        vol.voxels[(vz * vol.ny + vy) * vol.nx + vx] as f32
+        let fx = (gx * stride).min(vol.nx - 1) as f32;
+        let fy = (gy * stride).min(vol.ny - 1) as f32;
+        let fz = (gz as f32 * z_step_vox).min((vol.nz - 1) as f32);
+        // Smoothstep-weighted trilinear sample along Z eliminates slice-boundary staircase ridges
+        let z0 = fz.floor() as usize;
+        let z1 = (z0 + 1).min(vol.nz - 1);
+        let t_raw = (fz - z0 as f32).clamp(0.0, 1.0);
+        let t = t_raw * t_raw * (3.0 - 2.0 * t_raw);
+        let x_i = fx as usize;
+        let y_i = fy as usize;
+        let v0 = vol.voxels[(z0 * vol.ny + y_i) * vol.nx + x_i] as f32;
+        let v1 = vol.voxels[(z1 * vol.ny + y_i) * vol.nx + x_i] as f32;
+        v0 + (v1 - v0) * t
     };
 
     let iso = opts.threshold_hu;
@@ -181,7 +205,7 @@ pub fn extract_isosurface(
     let to_world = |fx: f32, fy: f32, fz: f32| -> Vec3 {
         let mx = fx * stride as f32 * vol.spacing[0];
         let my = fy * stride as f32 * vol.spacing[1];
-        let mz = fz * stride as f32 * vol.spacing[2];
+        let mz = fz * z_step_vox * vol.spacing[2];
         let (rx, ry, rz) = if opts.center_at_origin {
             (mx - half_mm[0], mz - half_mm[2], half_mm[1] - my)
         } else {

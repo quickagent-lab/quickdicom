@@ -3707,7 +3707,7 @@ dependencies = [
 
 [[package]]
 name = "qa-med-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3732,7 +3732,7 @@ dependencies = [
 
 [[package]]
 name = "qa-med-iced"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "iced",
@@ -3744,11 +3744,12 @@ dependencies = [
 
 [[package]]
 name = "qa-med-renderer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",
  "glam",
+ "half",
  "image",
  "qa-3d-core",
  "qa-med-core",
@@ -3782,7 +3783,7 @@ dependencies = [
 
 [[package]]
 name = "quickdicom"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",

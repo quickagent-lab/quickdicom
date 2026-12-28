@@ -337,7 +337,8 @@ impl MedicalVolumePipeline {
         }
     }
 
-    /// Upload a `Volume3d` into a 3D `R16Unorm` GPU texture (cached by `volume_key`).
+    /// Upload a `Volume3d` into a hardware-filtered 3D `R16Float` GPU texture (cached by `volume_key`).
+    /// Uses 16-bit half-float precision (zero 8-bit HU quantization banding).
     pub fn ensure_volume(
         &mut self,
         device: &wgpu::Device,
@@ -348,12 +349,56 @@ impl MedicalVolumePipeline {
         if self.uploaded_volume_key == volume_key && self.bind_group.is_some() {
             return;
         }
-        // Pack HU [-1024, +3072] into R8Unorm/R16Unorm; R8Unorm has universal filterable 3D support
-        // across Vulkan/DX12/Metal/llvmpipe without requiring TEXTURE_FORMAT_16BIT_NORM!
-        let mut bytes = Vec::with_capacity(vol.voxels.len());
-        for &hu in &vol.voxels {
-            let n = hu_to_norm(hu as f32);
-            bytes.push((n * 255.0).round() as u8);
+        // Apply a fast separable 3D Gaussian pre-filter [0.22, 0.56, 0.22] along X/Y/Z
+        // to suppress CT quantum mottle & hard binary voxel staircasing before uploading R16Float.
+        let nx = vol.nx;
+        let ny = vol.ny;
+        let nz = vol.nz;
+        let total = nx * ny * nz;
+        let mut buf_a: Vec<f32> = vol.voxels.iter().map(|&hu| hu_to_norm(hu as f32)).collect();
+        let mut buf_b = vec![0.0f32; total];
+        // Pass X
+        for z in 0..nz {
+            let z_off = z * ny * nx;
+            for y in 0..ny {
+                let row = z_off + y * nx;
+                for x in 0..nx {
+                    let xm = x.saturating_sub(1);
+                    let xp = (x + 1).min(nx - 1);
+                    buf_b[row + x] =
+                        0.22 * buf_a[row + xm] + 0.56 * buf_a[row + x] + 0.22 * buf_a[row + xp];
+                }
+            }
+        }
+        // Pass Y
+        for z in 0..nz {
+            let z_off = z * ny * nx;
+            for y in 0..ny {
+                let ym = y.saturating_sub(1);
+                let yp = (y + 1).min(ny - 1);
+                for x in 0..nx {
+                    buf_a[z_off + y * nx + x] = 0.22 * buf_b[z_off + ym * nx + x]
+                        + 0.56 * buf_b[z_off + y * nx + x]
+                        + 0.22 * buf_b[z_off + yp * nx + x];
+                }
+            }
+        }
+        // Pass Z (gentle 0.16/0.68/0.16 preserves thin ribs while smoothing slice ridges)
+        for z in 0..nz {
+            let zm = z.saturating_sub(1);
+            let zp = (z + 1).min(nz - 1);
+            let plane = ny * nx;
+            for i in 0..plane {
+                buf_b[z * plane + i] = 0.16 * buf_a[zm * plane + i]
+                    + 0.68 * buf_a[z * plane + i]
+                    + 0.16 * buf_a[zp * plane + i];
+            }
+        }
+
+        let mut f16_bytes = Vec::with_capacity(total * 2);
+        for &n in &buf_b {
+            let bits = half::f16::from_f32(n).to_bits();
+            f16_bytes.extend_from_slice(&bits.to_le_bytes());
         }
 
         let size = wgpu::Extent3d {
@@ -362,21 +407,21 @@ impl MedicalVolumePipeline {
             depth_or_array_layers: vol.nz as u32,
         };
         let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("quickdicom_volume_3d"),
+            label: Some("quickdicom_volume_3d_f16"),
             size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::R8Unorm,
+            format: wgpu::TextureFormat::R16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         queue.write_texture(
             tex.as_image_copy(),
-            &bytes,
+            &f16_bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(vol.nx as u32),
+                bytes_per_row: Some(vol.nx as u32 * 2),
                 rows_per_image: Some(vol.ny as u32),
             },
             size,
@@ -463,7 +508,7 @@ impl MedicalVolumePipeline {
             (params.camera.fov_y_deg.to_radians() * 0.5).tan()
         };
         let ortho_span = (params.camera.distance * 0.72).max(0.25);
-        let step_size = if params.refined { 0.0042 } else { 0.0095 };
+        let step_size = if params.refined { 0.0022 } else { 0.0045 };
 
         let uniforms = VolumeUniforms {
             cam_pos: [eye.x, eye.y, eye.z, ortho_span],

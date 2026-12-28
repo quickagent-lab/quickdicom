@@ -12,6 +12,7 @@ description = "WGPU 27 real-time 3D medical volume ray-marching renderer sharing
 anyhow = "1.0"
 bytemuck = { version = "1.18", features = ["derive"] }
 glam = "0.25"
+half = "2.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 qa-3d-core = { git = "https://github.com/quickagent-lab/quick3d.git", tag = "v0.2.0" }
 qa-med-core = { path = "../qa-med-core" }

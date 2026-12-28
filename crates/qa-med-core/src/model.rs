@@ -426,6 +426,8 @@ pub struct WorkspaceSnapshot {
     pub revision: u64,
     pub loaded_root: Option<String>,
     pub studies: Vec<StudySummary>,
+    #[serde(default)]
+    pub active_study_uid: Option<String>,
     pub layout: LayoutMode,
     pub active_viewport: usize,
     pub sync_scroll: bool,

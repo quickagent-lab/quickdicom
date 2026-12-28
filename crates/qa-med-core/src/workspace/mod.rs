@@ -139,7 +139,7 @@ impl MedicalWorkspace {
 
         // Append mode: preserve existing studies and assign collision-free Study UIDs & Series IDs.
         g.push_undo();
-        let mut new_primary_sids = Vec::new();
+        let mut new_study_uids = Vec::new();
         for mut study in collection.studies {
             // Ensure unique study_uid if the user appends a second copy or overlapping study UID
             let mut uid = study.study_uid.clone();
@@ -162,43 +162,31 @@ impl MedicalWorkspace {
                     loaded.study_uid = uid.clone();
                     g.series_map.insert(new_sid.clone(), loaded);
                     g.series_order.push(new_sid.clone());
-                    new_primary_sids.push(new_sid);
                 }
             }
+            new_study_uids.push(uid);
             g.studies.push(study);
         }
 
-        // Auto-place the newly appended CT into an adjacent viewport for instant side-by-side comparison.
-        if let Some(first_new_sid) = new_primary_sids.first().cloned() {
-            let target_vp = match g.layout {
-                LayoutMode::Single => {
-                    g.layout = LayoutMode::SideBySide;
-                    1
-                }
-                LayoutMode::SideBySide | LayoutMode::Stacked => {
-                    if g.viewports[1].series_id.is_none() {
-                        1
-                    } else {
-                        g.layout = LayoutMode::Grid2x2;
-                        2
-                    }
-                }
-                LayoutMode::Grid2x2 => (0..4)
-                    .find(|&i| g.viewports[i].series_id.is_none())
-                    .unwrap_or(3),
-            };
-            g.bind_series_to_viewport(target_vp, &first_new_sid);
-            g.active_viewport = target_vp;
-            // If we upgraded to Grid2x2 and have a second new series, populate viewport 3 too.
-            if g.layout == LayoutMode::Grid2x2
-                && target_vp == 2
-                && g.viewports[3].series_id.is_none()
-                && let Some(second_sid) = new_primary_sids.get(1)
-            {
-                g.bind_series_to_viewport(3, second_sid);
-            }
+        // Tabbed multi-study mode: keep the user's current layout (do NOT force side-by-side split!)
+        // and switch the active tab to the newly opened study.
+        if let Some(first_new_uid) = new_study_uids.first().cloned() {
+            g.switch_to_study_internal(&first_new_uid);
         }
         g.loaded_root = Some(root_str);
+        g.bump();
+        Ok(g.snapshot())
+    }
+
+    /// Switch the active study tab to `study_uid` while preserving the current layout
+    /// (Single, SideBySide, or Quad MPR+3D).
+    pub fn switch_study(&self, study_uid: &str) -> Result<WorkspaceSnapshot> {
+        let mut g = self.inner.write().expect("medical workspace lock poisoned");
+        if !g.studies.iter().any(|s| s.study_uid == study_uid) {
+            bail!("未找到对应病例：{study_uid}");
+        }
+        g.push_undo();
+        g.switch_to_study_internal(study_uid);
         g.bump();
         Ok(g.snapshot())
     }
@@ -316,6 +304,12 @@ impl MedicalWorkspace {
                     .as_str()
                     .ok_or_else(|| anyhow!("missing `study_uid`"))?;
                 Ok(serde_json::to_value(self.close_study(uid)?)?)
+            }
+            "switch_study" => {
+                let uid = args["study_uid"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("missing `study_uid`"))?;
+                Ok(serde_json::to_value(self.switch_study(uid)?)?)
             }
             "load_demo" => {
                 let dir = args["cache_dir"]
@@ -610,6 +604,46 @@ impl WorkspaceInner {
         }
     }
 
+    pub(super) fn switch_to_study_internal(&mut self, study_uid: &str) {
+        let Some(study) = self.studies.iter().find(|s| s.study_uid == study_uid) else {
+            return;
+        };
+        let study_sids: Vec<String> = study.series.iter().map(|s| s.series_id.clone()).collect();
+        let Some(primary_sid) = study_sids.first().cloned() else {
+            return;
+        };
+
+        let is_quad_mpr = self.layout == LayoutMode::Grid2x2
+            && self.viewports[0].view_mode == ViewMode::Axial
+            && self.viewports[1].view_mode == ViewMode::Coronal
+            && self.viewports[2].view_mode == ViewMode::Sagittal;
+
+        if is_quad_mpr {
+            let modes = [
+                ViewMode::Axial,
+                ViewMode::Coronal,
+                ViewMode::Sagittal,
+                ViewMode::Volume3d,
+            ];
+            self.crosshair_norm = [0.5, 0.5, 0.5];
+            for (i, mode) in modes.into_iter().enumerate() {
+                self.bind_series_to_viewport(i, &primary_sid);
+                self.set_viewport_mode(i, mode);
+                self.viewports[i].show_crosshair = mode != ViewMode::Volume3d;
+            }
+            self.sync_crosshair_slices();
+            self.active_viewport = 0;
+        } else {
+            let target_vp = if self.layout == LayoutMode::Single {
+                0
+            } else {
+                self.active_viewport.min(self.layout.viewport_count().saturating_sub(1))
+            };
+            self.bind_series_to_viewport(target_vp, &primary_sid);
+            self.active_viewport = target_vp;
+        }
+    }
+
     pub(super) fn snapshot(&self) -> WorkspaceSnapshot {
         let studies = if self.mask_identity {
             self.studies
@@ -625,10 +659,18 @@ impl WorkspaceInner {
         } else {
             self.studies.clone()
         };
+        let active_study_uid = self
+            .viewports
+            .get(self.active_viewport)
+            .and_then(|vp| vp.series_id.as_deref())
+            .and_then(|sid| self.series_map.get(sid))
+            .map(|s| s.study_uid.clone())
+            .or_else(|| self.studies.first().map(|s| s.study_uid.clone()));
         WorkspaceSnapshot {
             revision: self.revision,
             loaded_root: self.loaded_root.clone(),
             studies,
+            active_study_uid,
             layout: self.layout,
             active_viewport: self.active_viewport,
             sync_scroll: self.sync_scroll,

@@ -214,18 +214,76 @@ fn multi_study_append_and_close_preserve_existing_cts() {
     assert_eq!(snap1.layout, LayoutMode::Single);
     assert_eq!(snap1.viewports[0].series_id.as_deref(), Some("S01"));
 
-    // Append CT B -> keeps CT A, auto-upgrades to 1x2 SideBySide, binds CT B into viewport 1!
+    // Append CT B -> keeps CT A in tab bar, preserves Single layout (no forced side-by-side split!),
+    // and activates CT B tab in viewport 0!
     let snap2 = ws
         .open_path_with_mode(&s2.join("series_01_chest_ct_current"), true)
         .unwrap();
     assert_eq!(snap2.studies.len(), 2);
-    assert_eq!(snap2.layout, LayoutMode::SideBySide);
-    assert_eq!(snap2.viewports[0].series_id.as_deref(), Some("S01"));
-    assert_eq!(snap2.viewports[1].series_id.as_deref(), Some("S02"));
-    assert_eq!(snap2.active_viewport, 1);
+    assert_eq!(snap2.layout, LayoutMode::Single);
+    assert_eq!(snap2.viewports[0].series_id.as_deref(), Some("S02"));
+    assert_eq!(
+        snap2.active_study_uid.as_deref(),
+        Some(snap2.studies[1].study_uid.as_str())
+    );
 
-    // Close CT A -> CT B remains open cleanly and moves to viewport 0
+    // Switch back to CT A tab via switch_study
     let uid_a = snap2.studies[0].study_uid.clone();
+    let snap_a = ws.switch_study(&uid_a).unwrap();
+    assert_eq!(snap_a.viewports[0].series_id.as_deref(), Some("S01"));
+    assert_eq!(snap_a.active_study_uid.as_deref(), Some(uid_a.as_str()));
+
+    // Window/Grayscale adjust -> undo restores exact WL/WW; transform reset also restores default WL/WW!
+    let orig_wc = snap_a.viewports[0].window_center;
+    let orig_ww = snap_a.viewports[0].window_width;
+    let adjusted: WorkspaceSnapshot = serde_json::from_value(
+        ws.apply_action(json!({
+            "action": "set_window",
+            "viewport": 0,
+            "window_center": 320.0,
+            "window_width": 1800.0
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!((adjusted.viewports[0].window_center - 320.0).abs() < 1e-3);
+    assert!(adjusted.can_undo);
+
+    let undone: WorkspaceSnapshot = serde_json::from_value(
+        ws.apply_action(json!({ "action": "undo" })).unwrap(),
+    )
+    .unwrap();
+    assert!((undone.viewports[0].window_center - orig_wc).abs() < 1e-3);
+    assert!((undone.viewports[0].window_width - orig_ww).abs() < 1e-3);
+
+    // Adjust again, then hit transform reset -> must restore default WL/WW and Grayscale LUT!
+    ws.apply_action(json!({
+        "action": "set_window",
+        "viewport": 0,
+        "window_center": 250.0,
+        "window_width": 900.0
+    }))
+    .unwrap();
+    ws.apply_action(json!({
+        "action": "set_lut",
+        "viewport": 0,
+        "lut": "hot_iron"
+    }))
+    .unwrap();
+    let reset: WorkspaceSnapshot = serde_json::from_value(
+        ws.apply_action(json!({
+            "action": "set_transform",
+            "viewport": 0,
+            "reset": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!((reset.viewports[0].window_center - orig_wc).abs() < 1e-3);
+    assert!((reset.viewports[0].window_width - orig_ww).abs() < 1e-3);
+    assert_eq!(reset.viewports[0].lut, LutKind::Grayscale);
+
+    // Close CT A -> CT B remains open cleanly in viewport 0
     let snap3 = ws.close_study(&uid_a).unwrap();
     assert_eq!(snap3.studies.len(), 1);
     assert_eq!(snap3.layout, LayoutMode::Single);

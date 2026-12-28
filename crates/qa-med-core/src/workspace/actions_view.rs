@@ -143,11 +143,15 @@ impl MedicalWorkspace {
             "set_window" => {
                 let mut g = self.inner.write().expect("lock");
                 let apply_all = args["apply_all"].as_bool().unwrap_or(false);
+                let record_undo = args["record_undo"].as_bool().unwrap_or(true);
                 let indices: Vec<usize> = if apply_all {
                     (0..g.layout.viewport_count()).collect()
                 } else {
                     vec![resolve_vp(&g, &args)?]
                 };
+                if record_undo {
+                    g.push_undo();
+                }
                 for vp_idx in indices {
                     if let Some(preset_name) = args["preset"].as_str() {
                         let lower = preset_name.trim().to_ascii_lowercase();
@@ -201,6 +205,7 @@ impl MedicalWorkspace {
                 let lut = LutKind::parse(raw).ok_or_else(|| anyhow!("unknown LUT `{raw}`"))?;
                 let mut g = self.inner.write().expect("lock");
                 let vp_idx = resolve_vp(&g, &args)?;
+                g.push_undo();
                 g.viewports[vp_idx].lut = lut;
                 g.bump();
                 Ok(serde_json::to_value(g.snapshot())?)
@@ -208,8 +213,18 @@ impl MedicalWorkspace {
             "set_transform" => {
                 let mut g = self.inner.write().expect("lock");
                 let vp_idx = resolve_vp(&g, &args)?;
+                let is_reset = args["reset"].as_bool().unwrap_or(false);
+                if is_reset {
+                    g.push_undo();
+                }
+                let default_win = if is_reset {
+                    g.current_slice(vp_idx)
+                        .map(|s| (s.default_wc, s.default_ww))
+                } else {
+                    None
+                };
                 let vp = &mut g.viewports[vp_idx];
-                if args["reset"].as_bool().unwrap_or(false) {
+                if is_reset {
                     vp.zoom = 1.0;
                     vp.pan_x = 0.0;
                     vp.pan_y = 0.0;
@@ -221,6 +236,17 @@ impl MedicalWorkspace {
                     vp.gamma = 1.0;
                     vp.sharpen = 0.0;
                     vp.black_bg_lock = true;
+                    vp.lut = LutKind::Grayscale;
+                    if let Some((wc, ww)) = default_win {
+                        vp.window_center = wc;
+                        vp.window_width = ww;
+                        vp.window_preset = "default".into();
+                    }
+                    if vp.view_mode == ViewMode::Volume3d {
+                        vp.vr_yaw_deg = 25.0;
+                        vp.vr_pitch_deg = -12.0;
+                        vp.vr_clip = 0.0;
+                    }
                 }
                 if let Some(c) = args["contrast"].as_f64() {
                     vp.contrast = c.clamp(0.5, 2.5);
