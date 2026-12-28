@@ -1,0 +1,17 @@
+[package]
+name = "qa-med-iced"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Native Iced WGPU 3D DICOM workbench reusing qa-3d-iced (Anatomical A/P/L/R/S/I OrientationCube, Orbit/Pan/Zoom, progressive volume ray-marching)"
+
+[dependencies]
+anyhow = "1.0"
+iced = { version = "0.14.0", features = ["canvas", "image", "wgpu"] }
+qa-3d-core = { git = "https://github.com/quickagent-lab/quick3d.git", tag = "v0.2.0" }
+qa-3d-iced = { git = "https://github.com/quickagent-lab/quick3d.git", tag = "v0.2.0" }
+qa-med-core = { path = "../qa-med-core" }
+qa-med-renderer = { path = "../qa-med-renderer" }

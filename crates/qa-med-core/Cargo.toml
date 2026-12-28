@@ -1,0 +1,32 @@
+[package]
+name = "qa-med-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust DICOM medical imaging core (16-bit HU, WL/WW, MPR/MIP/MinIP, measurements, PHI anonymization, Surface Nets STL/GLB/OBJ export bridged to Quick3D)"
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.8"
+base64 = "0.22"
+chrono = "0.4"
+dicom-core = "0.10"
+dicom-dictionary-std = "0.10"
+dicom-object = "0.10"
+dicom-pixeldata = { version = "0.10", features = ["openjp2"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+qa-3d-core = { git = "https://github.com/quickagent-lab/quick3d.git", tag = "v0.2.0" }
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.45", features = ["rt-multi-thread"] }
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"

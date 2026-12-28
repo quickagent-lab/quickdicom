@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/qa-med-core",
+    "crates/qa-med-renderer",
+    "crates/qa-med-iced",
+    "crates/quickdicom",
+]
+default-members = [
+    "crates/qa-med-core",
+    "crates/qa-med-renderer",
+    "crates/quickdicom",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["hahaliangchen <https://github.com/hahaliangchen>"]
+license = "Apache-2.0"
+repository = "https://github.com/quickagent-lab/quickdicom"
+homepage = "https://github.com/quickagent-lab/quickdicom"

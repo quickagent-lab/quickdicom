@@ -1,0 +1,21 @@
+[package]
+name = "qa-med-renderer"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "WGPU 27 real-time 3D medical volume ray-marching renderer sharing Camera3D with Quick3D (with automatic CPU rayon fallback)"
+
+[dependencies]
+anyhow = "1.0"
+bytemuck = { version = "1.18", features = ["derive"] }
+glam = "0.25"
+image = { version = "0.25", default-features = false, features = ["png"] }
+qa-3d-core = { git = "https://github.com/quickagent-lab/quick3d.git", tag = "v0.2.0" }
+qa-med-core = { path = "../qa-med-core" }
+wgpu = "27.0"
+
+[dev-dependencies]
+tempfile = "3"

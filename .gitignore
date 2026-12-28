@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+.DS_Store
+Thumbs.db
+*.swp
+*.dcm
+*.stl
+*.glb
+*.obj
+*.mtl
+!assets/
