@@ -27,9 +27,9 @@ use qa_med_core::workspace::MedicalWorkspace;
 use qa_med_iced::{VolumeViewportEvent, VolumeViewportWidget, volume_3d_view};
 use qa_med_renderer::{AnatomyColorPalette, VolumeRenderParams, VolumeVisualMode};
 use qa_mini_agent::{
-    AgentTurnOutcome, ChatMessage, ChatRole, MiniModelConfig, ModelPresetKind,
-    import_deepseek_from_quickagent, load_model_config, run_agent_turn, save_model_config,
-    test_model_connection,
+    AgentTurnOutcome, AttachmentKind, ChatAttachment, ChatMessage, ChatRole, MiniModelConfig,
+    ModelPresetKind, import_deepseek_from_quickagent, load_attachment_from_path, load_model_config,
+    run_agent_turn_with_attachments, save_model_config, test_model_connection,
 };
 use serde_json::json;
 
@@ -100,6 +100,10 @@ pub enum Msg {
     AiInputChanged(String),
     AiSendInput,
     AiSendPrompt(String),
+    AiPickFiles,
+    AiPickFolder,
+    AiFilesPicked(Vec<PathBuf>),
+    AiRemoveAttachment(usize),
     AiStop,
     AiClearChat,
     AiTurnFinished(Result<AgentTurnOutcome, String>),
@@ -311,6 +315,7 @@ struct ViewerApp {
     testing_conn: bool,
     conn_status: Option<(bool, String)>,
     ai_messages: Vec<ChatMessage>,
+    ai_attachments: Vec<ChatAttachment>,
     ai_input: String,
     ai_running: bool,
     ai_cancel: Option<Arc<AtomicBool>>,
@@ -358,6 +363,7 @@ impl ViewerApp {
             testing_conn: false,
             conn_status: None,
             ai_messages: Vec::new(),
+            ai_attachments: Vec::new(),
             ai_input: String::new(),
             ai_running: false,
             ai_cancel: None,
@@ -796,20 +802,92 @@ impl ViewerApp {
             }
             // ── Embedded Mini QuickAgent ───────────────────────────────────
             Msg::AiInputChanged(s) => self.ai_input = s,
+            Msg::AiPickFiles => {
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("选择图片、检查报告文档或 DICOM/ZIP 影像文件")
+                            .add_filter(
+                                "图片与病历/影像文档",
+                                &[
+                                    "png", "jpg", "jpeg", "webp", "bmp", "docx", "pdf", "txt",
+                                    "md", "csv", "json", "xml", "dcm", "dicom", "ima", "zip",
+                                ],
+                            )
+                            .pick_files()
+                            .await
+                            .map(|handles| handles.into_iter().map(|h| h.path().to_path_buf()).collect())
+                            .unwrap_or_default()
+                    },
+                    Msg::AiFilesPicked,
+                );
+            }
+            Msg::AiPickFolder => {
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("选择本地病例 / DICOM 影像文件夹")
+                            .pick_folder()
+                            .await
+                            .map(|h| vec![h.path().to_path_buf()])
+                            .unwrap_or_default()
+                    },
+                    Msg::AiFilesPicked,
+                );
+            }
+            Msg::AiFilesPicked(paths) => {
+                let mut added = 0usize;
+                for p in paths {
+                    match load_attachment_from_path(&p) {
+                        Ok(att) => {
+                            self.ai_attachments.push(att);
+                            added += 1;
+                        }
+                        Err(e) => {
+                            self.status = format!("附件加载失败：{e}");
+                        }
+                    }
+                }
+                if added > 0 {
+                    self.inspector_tab = InspectorTab::Assistant;
+                    self.status = format!("已添加 {added} 份资料到 Mini QuickAgent 对话附件");
+                }
+            }
+            Msg::AiRemoveAttachment(idx) => {
+                if idx < self.ai_attachments.len() {
+                    self.ai_attachments.remove(idx);
+                }
+            }
             Msg::AiSendInput => {
-                let prompt = self.ai_input.trim().to_string();
-                if prompt.is_empty() || self.ai_running {
+                if self.ai_running {
                     return Task::none();
                 }
+                let mut prompt = self.ai_input.trim().to_string();
+                if prompt.is_empty() && self.ai_attachments.is_empty() {
+                    return Task::none();
+                }
+                if prompt.is_empty() {
+                    let has_imaging = self
+                        .ai_attachments
+                        .iter()
+                        .any(|a| a.kind == AttachmentKind::ImagingSource);
+                    prompt = if has_imaging {
+                        "请检查我附带的影像资料/目录，并在软件中直接打开查看。".to_string()
+                    } else {
+                        "请阅读我上传的图片或报告文档，并结合当前 CT 影像做对照分析。".to_string()
+                    };
+                }
                 self.ai_input.clear();
-                return self.launch_ai_turn(prompt);
+                let atts = std::mem::take(&mut self.ai_attachments);
+                return self.launch_ai_turn_with_attachments(prompt, atts);
             }
             Msg::AiSendPrompt(prompt) => {
                 if self.ai_running {
                     return Task::none();
                 }
                 self.inspector_tab = InspectorTab::Assistant;
-                return self.launch_ai_turn(prompt);
+                let atts = std::mem::take(&mut self.ai_attachments);
+                return self.launch_ai_turn_with_attachments(prompt, atts);
             }
             Msg::AiStop => {
                 if let Some(ref flag) = self.ai_cancel {
@@ -819,6 +897,7 @@ impl ViewerApp {
             Msg::AiClearChat => {
                 if !self.ai_running {
                     self.ai_messages.clear();
+                    self.ai_attachments.clear();
                 }
             }
             Msg::AiTurnFinished(res) => {
@@ -828,7 +907,11 @@ impl ViewerApp {
                     Ok(outcome) => {
                         self.ai_messages.push(outcome.assistant_message);
                         if outcome.mutated_state {
+                            let prev_key = self.analyzed_vol_key;
                             self.sync_from_workspace();
+                            if self.analyzed_vol_key != prev_key && !self.nodules.is_empty() {
+                                self.focus_nodule(0);
+                            }
                         }
                         self.status = format!("Mini QuickAgent 完成（{} ms）", outcome.elapsed_ms);
                     }
@@ -838,6 +921,7 @@ impl ViewerApp {
                             content: err,
                             reasoning: None,
                             tools: Vec::new(),
+                            attachments: Vec::new(),
                         });
                     }
                 }
@@ -920,12 +1004,22 @@ impl ViewerApp {
     }
 
     fn launch_ai_turn(&mut self, prompt: String) -> Task<Msg> {
+        self.launch_ai_turn_with_attachments(prompt, Vec::new())
+    }
+
+    fn launch_ai_turn_with_attachments(
+        &mut self,
+        prompt: String,
+        attachments: Vec<ChatAttachment>,
+    ) -> Task<Msg> {
         let history = self.ai_messages.clone();
+        let att_labels: Vec<String> = attachments.iter().map(|a| a.chip_label()).collect();
         self.ai_messages.push(ChatMessage {
             role: ChatRole::User,
             content: prompt.clone(),
             reasoning: None,
             tools: Vec::new(),
+            attachments: att_labels,
         });
         let cancel = Arc::new(AtomicBool::new(false));
         self.ai_cancel = Some(Arc::clone(&cancel));
@@ -937,7 +1031,7 @@ impl ViewerApp {
             async move {
                 tokio::task::spawn_blocking(move || {
                     let domain = MedicalMiniDomain::new(ws);
-                    run_agent_turn(&cfg, &domain, &history, &prompt, cancel)
+                    run_agent_turn_with_attachments(&cfg, &domain, &history, &prompt, &attachments, cancel)
                         .map_err(|e| e.to_string())
                 })
                 .await
@@ -1392,6 +1486,7 @@ impl ViewerApp {
             config: &self.ai_config,
             draft_config: &self.draft_config,
             messages: &self.ai_messages,
+            pending_attachments: &self.ai_attachments,
             input: &self.ai_input,
             running: self.ai_running,
             reveal_key: self.reveal_key,
@@ -1445,6 +1540,7 @@ impl ViewerApp {
                 config: &self.ai_config,
                 draft_config: &self.draft_config,
                 messages: &self.ai_messages,
+                pending_attachments: &self.ai_attachments,
                 input: &self.ai_input,
                 running: self.ai_running,
                 reveal_key: self.reveal_key,
@@ -1518,32 +1614,33 @@ pub fn capture_headless_ui_screenshot(
             app.ai_messages = vec![
                 ChatMessage {
                     role: ChatRole::User,
-                    content: "切到肺窗，定位最大肺结节并生成辅助阅片所见记录".to_string(),
+                    content: "去 /data 目录找到 0068 病例自动打开，对照我传的去年 CT 报告对比最大结节".to_string(),
                     reasoning: None,
                     tools: Vec::new(),
+                    attachments: vec!["[文] 2025_年度体检CT报告.docx".to_string()],
                 },
                 ChatMessage {
                     role: ChatRole::Assistant,
                     content: format!(
-                        "已切换至肺窗（W 1500 / L -600）并将三平面十字准星联动至最大病灶 {n0_desc}。\n\n\
-                        【辅助阅片所见】\n\
-                        1. 共自动检出 {} 处孤立肺部结节，最大者位于右肺上叶外周，呈实性密度，边缘较清晰。\n\
-                        2. 肺血管树与主支气管走形自然，未见明显截断征象。\n\
-                        3. 建议：结合既往影像对比评估倍增时间（仅作辅助参考，最终诊断以临床医师为准）。",
+                        "已在目录中定位 `LIDC-IDRI-0068`（261 层薄层 CT）并在工作台自动打开，肺窗十字准星已锁定 {n0_desc}。\n\n\
+                        【与既往 Word 报告对照】\n\
+                        1. 去年报告记录右肺上叶结节约 8.9 mm，本次实测 9.7 mm（增大约 0.8 mm，实性边界清）。\n\
+                        2. 全肺共检出 {} 处结节，双肺血管树走形自然。\n\
+                        3. 建议结合临床进一步随访（仅作辅助参考，最终诊断以临床医师为准）。",
                         app.nodules.len()
                     ),
                     reasoning: None,
                     tools: vec![
                         ToolTrace {
-                            name: "dicom_state".into(),
-                            args_preview: "{}".into(),
-                            result_preview: "512x512x261 CT".into(),
+                            name: "dicom_browse_folder".into(),
+                            args_preview: "path=\"/data\", query=\"0068\"".into(),
+                            result_preview: "found lidc-idri-0068/ct (261 dcm)".into(),
                             ok: true,
                         },
                         ToolTrace {
-                            name: "dicom_set_window".into(),
-                            args_preview: "preset=lung, apply_all=true".into(),
-                            result_preview: "WC -600 / WW 1500".into(),
+                            name: "dicom_open".into(),
+                            args_preview: "path=\"/data/lidc-idri-0068/ct\"".into(),
+                            result_preview: "512x512x261 CT loaded".into(),
                             ok: true,
                         },
                         ToolTrace {
@@ -1553,6 +1650,7 @@ pub fn capture_headless_ui_screenshot(
                             ok: true,
                         },
                     ],
+                    attachments: Vec::new(),
                 },
             ];
         }

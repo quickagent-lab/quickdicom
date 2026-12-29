@@ -5,7 +5,7 @@ use iced::widget::{
     button, checkbox, column, container, row, scrollable, space, text, text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
-use qa_mini_agent::{ChatMessage, ChatRole, MiniModelConfig, ModelPresetKind};
+use qa_mini_agent::{ChatAttachment, ChatMessage, ChatRole, MiniModelConfig, ModelPresetKind};
 
 use crate::gui::Msg;
 use crate::gui_panels::{BG_CANVAS, BG_CARD, BG_CONTROL, EMERALD, EMERALD_SOFT, FG_MUTED, FG_PRIMARY};
@@ -14,6 +14,7 @@ pub struct MiniAiUiState<'a> {
     pub config: &'a MiniModelConfig,
     pub draft_config: &'a MiniModelConfig,
     pub messages: &'a [ChatMessage],
+    pub pending_attachments: &'a [ChatAttachment],
     pub input: &'a str,
     pub running: bool,
     pub reveal_key: bool,
@@ -24,7 +25,7 @@ pub struct MiniAiUiState<'a> {
 const QUICK_PROMPTS: &[(&str, &str)] = &[
     ("四联 MPR+3D", "帮我切换到 2x2 四联 MPR+3D 视图，并把 3D 设为胸廓前壁裁剪 25%"),
     ("肺窗看结节", "帮我切到肺窗并告诉我当前序列的层数、像素间距和窗宽窗位"),
-    ("骨骼 3D 视图", "把 3D 容积视图切换为骨骼预设，稍微斜角展示肋骨与脊柱"),
+    ("找并打开病例", "请先列出我选择的影像目录里有哪些 CT 病例，并帮我自动打开"),
     ("导出骨骼 STL", "帮我提取骨骼三维网格并导出为 quickdicom_bone.stl"),
 ];
 
@@ -106,7 +107,7 @@ pub fn view_ai_drawer_body<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
             container(
                 column![
                     text("专属医疗影像 AI 助手已就绪").size(12.2).color(FG_PRIMARY),
-                    text("仅服务于 QuickDICOM，不触碰外部系统文件。可直接说：\n• 「切到肺窗并查看当前序列参数」\n• 「生成胸部 CT 辅助影像所见记录」\n• 「导出骨骼 STL 模型用于 3D 打印」")
+                    text("支持上传图片、Word/PDF/TXT 报告及影像目录，也可直接说：\n• 「去 /data 目录找 0068 病例并在软件里打开」\n• 「读我上传的去年 CT 报告，对比当前结节变化」\n• 「切肺窗并导出骨骼 STL 模型」")
                         .size(11.0)
                         .line_height(1.45)
                         .color(FG_MUTED),
@@ -129,6 +130,32 @@ pub fn view_ai_drawer_body<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
         for msg in st.messages {
             let is_user = msg.role == ChatRole::User;
             let mut bubble_col = column![].spacing(5).width(Length::Fill);
+            if !msg.attachments.is_empty() {
+                let mut att_col = column![].spacing(3);
+                for label in &msg.attachments {
+                    att_col = att_col.push(
+                        container(
+                            text(label.clone())
+                                .size(10.0)
+                                .color(if is_user { Color::from_rgb8(9, 16, 14) } else { EMERALD_SOFT }),
+                        )
+                        .padding([2, 6])
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(if is_user {
+                                Color::from_rgba(0.0, 0.0, 0.0, 0.14)
+                            } else {
+                                BG_CANVAS
+                            })),
+                            border: Border {
+                                radius: 5.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                    );
+                }
+                bubble_col = bubble_col.push(att_col);
+            }
             if !msg.tools.is_empty() {
                 let mut tool_col = column![].spacing(3);
                 for tr in &msg.tools {
@@ -225,30 +252,88 @@ pub fn view_ai_drawer_body<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
             .on_press(Msg::AiSendInput)
     };
 
-    let composer = container(
+    let mut composer_col = column![].spacing(6).width(Length::Fill);
+
+    // Pending uploaded attachments (images / DOCX / PDF / TXT / DICOM folders)
+    if !st.pending_attachments.is_empty() {
+        let mut att_list = column![].spacing(4).width(Length::Fill);
+        for (idx, att) in st.pending_attachments.iter().enumerate() {
+            let chip = container(
+                row![
+                    text(att.chip_label())
+                        .size(10.6)
+                        .color(EMERALD_SOFT),
+                    text(format!("· {}", att.summary))
+                        .size(9.8)
+                        .color(FG_MUTED),
+                    space::horizontal(),
+                    button(text("×").size(11).color(FG_MUTED))
+                        .padding([0, 5])
+                        .style(|_, _| button::Style {
+                            background: None,
+                            text_color: FG_MUTED,
+                            ..Default::default()
+                        })
+                        .on_press(Msg::AiRemoveAttachment(idx)),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .padding([3, 7])
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(BG_CANVAS)),
+                border: Border {
+                    radius: 6.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba8(16, 185, 129, 0.32),
+                },
+                ..Default::default()
+            });
+            att_list = att_list.push(chip);
+        }
+        composer_col = composer_col.push(att_list);
+    }
+
+    let attach_bar = row![
+        icon_pill_btn("+ 图/文档", Msg::AiPickFiles, false),
+        icon_pill_btn("+ 影像目录", Msg::AiPickFolder, false),
+        space::horizontal(),
+        text(if st.config.enable_vision { "多模态已开" } else { "文档/目录就绪" })
+            .size(9.8)
+            .color(FG_MUTED),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    composer_col = composer_col.push(attach_bar).push(
         row![
-            text_input("输入指令操控影像，回车发送…", st.input)
+            text_input("发指令、传报告或让 AI 打开本地病例…", st.input)
                 .on_input(Msg::AiInputChanged)
                 .on_submit(Msg::AiSendInput)
                 .padding([7, 10])
-                .size(11.8)
+                .size(11.6)
                 .width(Length::Fill),
             action_btn,
         ]
         .spacing(6)
         .align_y(Alignment::Center),
-    )
-    .padding(10)
-    .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(BG_CARD)),
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
-            width: 1.0,
-            radius: 0.0.into(),
-        },
-        ..Default::default()
-    });
+    );
+
+    let composer = container(composer_col)
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(BG_CARD)),
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            ..Default::default()
+        });
 
     column![header, chips, scroll, composer]
         .width(Length::Fill)

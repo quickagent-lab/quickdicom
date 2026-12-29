@@ -74,7 +74,9 @@ Traditional open-source medical imaging stacks (3D Slicer, VTK, ITK, OHIF) requi
 - **Shared Studio 3D Controls (`qa-med-iced` + `qa-3d-iced`)**
   - Directly reuses `qa-3d-core::Camera3D` and `qa-3d-iced`'s **Orientation Cube** configured with clinical radiological anatomical labels (**`A / P / L / R / S / I`**), 3D Gizmo handles, and progressive idle refinement.
 - **Embedded Mini QuickAgent (`qa-mini-agent`)**
-  - In-process domain-only AI companion scoped strictly to QuickDICOM's medical imaging tools (zero shell / arbitrary filesystem tools), sharing live `MedicalWorkspace` state so every AI windowing / MPR / 3D / STL action updates the viewport instantaneously.
+  - In-process domain-only AI companion scoped strictly to QuickDICOM's 13 medical imaging tools (zero shell / arbitrary file write tools), sharing live `MedicalWorkspace` state so every AI windowing / MPR / 3D / folder-open action updates the viewport instantaneously.
+  - **Image, Document & Imaging-Folder Attachments**: Click **`+ 图/文档`** or **`+ 影像目录`** in the AI composer to attach `.png/.jpg/.webp` report screenshots (sent as OpenAI multimodal `image_url` when vision is enabled), `.docx/.pdf/.txt/.md/.csv/.json` prior medical reports (pure-Rust text extraction), or local DICOM/ZIP folders.
+  - **Safe Folder Discovery → Auto-Open**: Ask Mini QuickAgent to scan a local folder (`dicom_browse_folder`), locate a matching patient CT series, automatically open it in the live 3D/MPR workbench (`dicom_open`), and cross-reference findings with prior report documents (`medical_read_document`).
   - Built-in **⚙ Model Settings** modal supporting:
     - **Built-in Company Intranet DeepSeek** (configurable via compile-time `QA_BUILTIN_DEEPSEEK_URL` / `QA_BUILTIN_DEEPSEEK_KEY` / `QA_BUILTIN_DEEPSEEK_MODEL`, sidecar `ai_preset.json` next to the binary, or one-click import from an existing local QuickAgent `providers.yml` — zero secrets hardcoded in source!)
     - One-click switching to **DeepSeek Official API**, **Local Ollama (offline hospital intranet)**, or any **OpenAI-compatible endpoint**, with connectivity test and local persistence.

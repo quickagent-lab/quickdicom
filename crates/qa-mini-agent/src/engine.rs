@@ -10,6 +10,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::attachment::{AttachmentKind, ChatAttachment};
 use crate::config::{MiniModelConfig, is_private_or_intranet_url};
 
 /// Output returned by a single domain tool execution.
@@ -64,6 +65,8 @@ pub struct ChatMessage {
     pub reasoning: Option<String>,
     #[serde(default)]
     pub tools: Vec<ToolTrace>,
+    #[serde(default)]
+    pub attachments: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,13 +79,24 @@ pub struct AgentTurnOutcome {
 
 const MAX_TOOL_ROUNDS: usize = 10;
 
-/// Execute one complete user turn (possibly spanning multiple tool-calling rounds) against any
-/// OpenAI-compatible `/chat/completions` endpoint (DeepSeek / Ollama / vLLM / OpenAI).
+/// Execute one complete user turn (without attachments) against any OpenAI-compatible endpoint.
 pub fn run_agent_turn(
     cfg: &MiniModelConfig,
     domain: &dyn MiniAgentDomain,
     history: &[ChatMessage],
     user_input: &str,
+    cancel: Arc<AtomicBool>,
+) -> Result<AgentTurnOutcome> {
+    run_agent_turn_with_attachments(cfg, domain, history, user_input, &[], cancel)
+}
+
+/// Execute one complete user turn with optional image, document, or imaging-folder attachments.
+pub fn run_agent_turn_with_attachments(
+    cfg: &MiniModelConfig,
+    domain: &dyn MiniAgentDomain,
+    history: &[ChatMessage],
+    user_input: &str,
+    attachments: &[ChatAttachment],
     cancel: Arc<AtomicBool>,
 ) -> Result<AgentTurnOutcome> {
     if !cfg.is_configured() {
@@ -112,10 +126,63 @@ pub fn run_agent_turn(
             "content": msg.content,
         }));
     }
-    messages.push(json!({
-        "role": "user",
-        "content": user_input,
-    }));
+
+    // Build current user turn with extracted document text, imaging paths, and optional multimodal images
+    let mut prompt_buf = user_input.to_string();
+    let mut vision_parts: Vec<Value> = Vec::new();
+    let mut non_vision_img_count = 0usize;
+
+    if !attachments.is_empty() {
+        prompt_buf.push_str("\n\n<attached_files>\n");
+        for att in attachments {
+            prompt_buf.push_str(&format!(
+                "- 名称: {} | 类型: {:?} | 路径: {} | 摘要: {}\n",
+                att.name, att.kind, att.path, att.summary
+            ));
+            if let Some(ref txt) = att.extracted_text {
+                prompt_buf.push_str(&format!(
+                    "  <document_content name=\"{}\">\n{}\n  </document_content>\n",
+                    att.name, txt
+                ));
+            }
+            if att.kind == AttachmentKind::Image {
+                if cfg.enable_vision
+                    && let Some(ref bytes) = att.image_bytes
+                {
+                    let mime = att.mime_type.as_deref().unwrap_or("image/png");
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    vision_parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": format!("data:{mime};base64,{b64}") }
+                    }));
+                } else {
+                    non_vision_img_count += 1;
+                }
+            }
+        }
+        if non_vision_img_count > 0 {
+            prompt_buf.push_str(
+                "提示：用户附加了图片，但当前模型配置未开启多模态看图（enable_vision=false），\
+                 请告知用户可在「⚙ 模型设置」中勾选「开启多模态看图」并选择支持视觉的模型以直接识别图片内容。\n",
+            );
+        }
+        prompt_buf.push_str("</attached_files>");
+    }
+
+    if vision_parts.is_empty() {
+        messages.push(json!({
+            "role": "user",
+            "content": prompt_buf,
+        }));
+    } else {
+        let mut parts = Vec::with_capacity(1 + vision_parts.len());
+        parts.push(json!({ "type": "text", "text": prompt_buf }));
+        parts.extend(vision_parts);
+        messages.push(json!({
+            "role": "user",
+            "content": parts,
+        }));
+    }
 
     let tools_schema: Vec<Value> = domain
         .tool_definitions()
@@ -145,6 +212,7 @@ pub fn run_agent_turn(
                     content: "已停止当前执行。".into(),
                     reasoning: None,
                     tools: traces,
+                    attachments: Vec::new(),
                 },
                 mutated_state: mutated_any,
                 cancelled: true,
@@ -211,6 +279,7 @@ pub fn run_agent_turn(
                     },
                     reasoning: (!all_reasoning.is_empty()).then(|| all_reasoning.join("\n\n")),
                     tools: traces,
+                    attachments: Vec::new(),
                 },
                 mutated_state: mutated_any,
                 cancelled: false,
@@ -300,6 +369,7 @@ pub fn run_agent_turn(
             content: "已执行多步软件操作，达到单轮工具上限；如需继续请直接告诉我下一步指令。".into(),
             reasoning: (!all_reasoning.is_empty()).then(|| all_reasoning.join("\n\n")),
             tools: traces,
+            attachments: Vec::new(),
         },
         mutated_state: mutated_any,
         cancelled: false,
