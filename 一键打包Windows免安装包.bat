@@ -1,16 +1,16 @@
 @echo off
-chcp 65001 >nul
+setlocal
 echo ========================================================
-echo   QuickDICOM Windows x64 免安装绿色版 一键打包工具
+echo   QuickDICOM Windows x64 Portable Packager
 echo ========================================================
 echo.
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\build-win-portable.ps1"
-if %ERRORLEVEL% NEQ 0 (
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\build-win-portable.ps1"
+if errorlevel 1 (
     echo.
-    echo [失败] 打包过程出错，请查看上方报错信息。
+    echo [FAILED] Build exited with error %ERRORLEVEL%.
     pause
     exit /b %ERRORLEVEL%
 )
 echo.
-echo [成功] 免安装包已生成在 dist 目录中！
+echo [OK] Portable ZIP generated in dist folder.
 pause

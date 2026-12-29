@@ -1,4 +1,4 @@
-﻿<#
+﻿﻿<#
 .SYNOPSIS
     Build a standalone portable Windows x64 package for QuickDICOM (zero-console GUI + CLI/MCP).
 
