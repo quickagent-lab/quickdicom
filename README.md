@@ -16,17 +16,23 @@
 > For research, education, and software development only — **not cleared as a clinical diagnostic medical device (FDA / CE / NMPA)**.
 > 仅用于科研、教学、算法验证与辅助阅片软件开发，不替代执业医师的最终临床诊断。
 
+<br/>
+
+<img src="assets/showcase/ui_mini_agent.png" alt="QuickDICOM Clinical 3D Studio + Embedded Mini QuickAgent" width="100%" />
+
+<sub><b>QuickDICOM Clinical 3D Studio + Embedded Mini QuickAgent</b> — 真实 <code>LIDC-IDRI-0068</code> (<code>512×512×261</code>) 纯 Rust 原生 Iced + WGPU 4× MSAA 工作台：左侧 3 联 MPR 切片栈 · 中央临床珊瑚 3D 胸廓与 6 图层快切 · 右侧独立 AI 助手（支持图片 / Word / PDF / 影像目录上传与自动扫描打开病例）。</sub>
+
 </div>
 
 ---
 
-## Desktop Clinical Studio & Embedded Mini QuickAgent · 完整交互界面实拍
+## Desktop Clinical Studio · 病灶检出与局部特写工作台
 
-100% Pure-Rust Native Iced + WGPU 4× MSAA desktop workbench (`1440×900`, Obsidian Graphite + Surgical Emerald) with an embedded domain-only **Mini QuickAgent** (`内置公司内网 DeepSeek` / `官方 API` / `本地 Ollama` 一键切换)：
+<p align="center">
+  <img src="assets/showcase/ui_clinical_studio.png" alt="QuickDICOM Clinical Findings & Nodule Closeup Workbench" width="100%" />
+</p>
 
-| Embedded Mini QuickAgent Mode (`独立 AI 助手模式 · 实时调窗/定位/出报告`) | Clinical Findings & 3-Slice MPR Workbench (`病灶检出 + 局部特写工作台`) |
-| :---: | :---: |
-| ![QuickDICOM Mini QuickAgent UI](assets/showcase/ui_mini_agent.png) | ![QuickDICOM Clinical Studio UI](assets/showcase/ui_clinical_studio.png) |
+<sub>切换右侧「病灶检出」标签：纯 Rust 自动检出孤立肺结节、标注密度特征与三维体积，并联动底部翡翠准星局部肺窗特写与「一键让 Mini QuickAgent 解读」；「解剖分层」标签内置临床解剖组合预设与 6 层独立透明度精调。</sub>
 
 ---
 
