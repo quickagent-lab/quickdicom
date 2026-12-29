@@ -245,7 +245,39 @@ pub fn analyze_thorax_anatomy(vol: &Volume3d) -> AnatomyAnalysis {
         }
     }
 
-    let (lung_air, lung_vol_mm3) = keep_lung_components(&cand_air, nx, ny, nz, vox_vol_mm3);
+    let (mut lung_air, lung_vol_mm3) = keep_lung_components(&cand_air, nx, ny, nz, vox_vol_mm3);
+
+    // Restrict `lung_air` to the true thoracic Z span (where per-slice lung air area >= 1500 mm²)
+    // so full-body Head-to-Pelvis CTs never include nasal sinuses (connected via pharynx/trachea)
+    // or upper abdominal bowel gas in lung/nodule masks!
+    let slice_vox_area_mm2 = spacing[0] * spacing[1];
+    let min_thorax_slice_vox = ((1500.0 / slice_vox_area_mm2.max(0.25)).round() as usize).max(60);
+    let mut best_run = (0usize, 0usize);
+    let mut cur_start: Option<usize> = None;
+    for z in 0..nz {
+        let s = &lung_air[z * plane..(z + 1) * plane];
+        let cnt = s.iter().filter(|&&v| v != 0).count();
+        if cnt >= min_thorax_slice_vox {
+            if cur_start.is_none() {
+                cur_start = Some(z);
+            }
+            let st = cur_start.unwrap();
+            if z + 1 - st > best_run.1 - best_run.0 {
+                best_run = (st, z + 1);
+            }
+        } else {
+            cur_start = None;
+        }
+    }
+    if best_run.1 > best_run.0 + 6 {
+        let keep_lo = best_run.0.saturating_sub(3);
+        let keep_hi = (best_run.1 + 4).min(nz);
+        for z in 0..nz {
+            if z < keep_lo || z >= keep_hi {
+                lung_air[z * plane..(z + 1) * plane].fill(0);
+            }
+        }
+    }
 
     // ── Step 3: Smooth Closed Lung Envelope (radius 2 keeps left & right lobes cleanly separated!) ──
     let mut lung_envelope: Vec<u8> = (0..nz)
@@ -435,15 +467,18 @@ pub fn analyze_thorax_anatomy(vol: &Volume3d) -> AnatomyAnalysis {
         }
     }
 
-    // Also build a slightly wider closed lung mask (`r=4`) ONLY for subpleural nodule search,
-    // so nodules sitting near the outer pleural rim (like LIDC-IDRI-0068 N02/N03) are never missed!
+    // Also build a slightly wider closed lung mask (`r=3`) ONLY for subpleural nodule search,
+    // excluding the very bottom 2 diaphragmatic-sulcus slices so diaphragm domes never cause false positives!
     let nodule_lung_env: Vec<u8> = (0..nz)
         .into_par_iter()
         .flat_map_iter(|z| {
+            if z <= lung_z_min + 2 || z >= lung_z_max {
+                return vec![0u8; plane];
+            }
             let s = &lung_air[z * plane..(z + 1) * plane];
             let b = &body_mask[z * plane..(z + 1) * plane];
             let h = &hu_grid[z * plane..(z + 1) * plane];
-            let closed = close_and_fill_lung_slice(s, b, h, nx, ny, 4);
+            let closed = close_and_fill_lung_slice(s, b, h, nx, ny, 3);
             erode_2d(&closed, nx, ny, 1)
         })
         .collect();
@@ -502,7 +537,7 @@ pub fn analyze_thorax_anatomy(vol: &Volume3d) -> AnatomyAnalysis {
     }
 
     nodules.sort_by(|a, b| b.diameter_mm.total_cmp(&a.diameter_mm));
-    nodules.truncate(8);
+    nodules.truncate(6);
     for (i, n) in nodules.iter_mut().enumerate() {
         n.id = format!("N{:02}", i + 1);
     }
@@ -664,16 +699,41 @@ fn keep_lung_components(
     }
 
     comps.sort_by(|a, b| b.0.cmp(&a.0));
+    let plane = nx * ny;
+    let z_bounds = |voxels: &[usize]| -> (usize, usize) {
+        let mut zmin = nz;
+        let mut zmax = 0usize;
+        for &idx in voxels {
+            let z = idx / plane;
+            zmin = zmin.min(z);
+            zmax = zmax.max(z);
+        }
+        (zmin, zmax)
+    };
     let largest = comps.first().map(|c| c.0).unwrap_or(0);
-    let min_keep = ((largest as f32 * 0.08) as usize).max(200);
+    let primary_z = comps
+        .first()
+        .map(|(_, v)| z_bounds(v))
+        .unwrap_or((0, nz.saturating_sub(1)));
+    let min_keep = ((largest as f32 * 0.14) as usize).max(200);
     let mut out = vec![0u8; total];
     let mut kept_vox = 0usize;
-    for (count, voxels) in comps.into_iter().take(3) {
-        if count >= min_keep {
-            kept_vox += count;
-            for idx in voxels {
-                out[idx] = 1;
+    let mut kept_count = 0usize;
+    for (count, voxels) in comps.into_iter() {
+        if kept_count >= 2 || count < min_keep {
+            break;
+        }
+        if kept_count > 0 {
+            // Secondary lung must overlap primary lung's thoracic Z range (rejects head sinuses & bowel gas!)
+            let (zmin, zmax) = z_bounds(&voxels);
+            if zmax < primary_z.0 || zmin > primary_z.1 {
+                continue;
             }
+        }
+        kept_count += 1;
+        kept_vox += count;
+        for idx in voxels {
+            out[idx] = 1;
         }
     }
     (out, kept_vox as f32 * vox_vol_mm3)
@@ -756,27 +816,68 @@ fn segment_tracheobronchial_tree(
     let total = plane * nz;
     let mut airways = vec![0u8; total];
 
-    // 1. Locate superior midline tracheal air seed (scan from top slice downward)
-    let x_lo = (nx as f32 * 0.36) as usize;
-    let x_hi = (nx as f32 * 0.64) as usize;
-    let y_lo = (ny as f32 * 0.22) as usize;
-    let y_hi = (ny as f32 * 0.66) as usize;
-    let z_lo = (nz as f32 * 0.65) as usize;
-    let cx_ref = nx as f32 * 0.50;
+    // 1. Locate superior midline tracheal air seed anchored to the actual thoracic lung apex
+    //    (invariant to full-body head-to-pelvis CTs or tall neck FOVs!)
+    let mut lz_min = nz;
+    let mut lz_max = 0usize;
+    let mut lx_min = nx;
+    let mut lx_max = 0usize;
+    for z in 0..nz {
+        let z_off = z * plane;
+        for y in 0..ny {
+            let row = z_off + y * nx;
+            for x in 0..nx {
+                if lung_air[row + x] != 0 {
+                    lz_min = lz_min.min(z);
+                    lz_max = lz_max.max(z);
+                    lx_min = lx_min.min(x);
+                    lx_max = lx_max.max(x);
+                }
+            }
+        }
+    }
+    if lz_max <= lz_min {
+        lz_min = 0;
+        lz_max = nz.saturating_sub(1);
+    }
+    let lung_h = (lz_max - lz_min).max(1);
+    let cx_ref = if lx_max > lx_min {
+        0.5 * (lx_min + lx_max) as f32
+    } else {
+        nx as f32 * 0.50
+    };
+    let x_lo = (cx_ref - nx as f32 * 0.12).max(2.0) as usize;
+    let x_hi = (cx_ref + nx as f32 * 0.12).min((nx.saturating_sub(2)) as f32) as usize;
+    let y_lo = (ny as f32 * 0.24) as usize;
+    let y_hi = (ny as f32 * 0.64) as usize;
+    let z_search_lo = (lz_min + (lung_h * 72) / 100).min(nz.saturating_sub(1));
+    let z_search_hi = (lz_max + 10).min(nz);
     let cy_ref = ny as f32 * 0.44;
 
     let mut seed: Option<(usize, usize, usize)> = None;
-    for z in (z_lo..nz).rev() {
+    for z in (z_search_lo..z_search_hi).rev() {
         let z_off = z * plane;
         let mut best: Option<(f32, usize, usize)> = None;
         for y in y_lo..y_hi {
             let row = z_off + y * nx;
             for x in x_lo..x_hi {
                 let idx = row + x;
-                if body_mask[idx] != 0 && hu_grid[idx] <= -830 {
-                    let dist = (x as f32 - cx_ref).hypot(y as f32 - cy_ref);
-                    if best.map_or(true, |(bd, _, _)| dist < bd) {
-                        best = Some((dist, x, y));
+                if body_mask[idx] != 0 && hu_grid[idx] <= -800 {
+                    // Require a small 3x3 air core so noise pixels aren't seeded
+                    let mut air_nbr = 0usize;
+                    for dy in -1i32..=1 {
+                        for dx in -1i32..=1 {
+                            let nidx = z_off + ((y as i32 + dy) as usize) * nx + ((x as i32 + dx) as usize);
+                            if hu_grid[nidx] <= -740 {
+                                air_nbr += 1;
+                            }
+                        }
+                    }
+                    if air_nbr >= 5 {
+                        let dist = (x as f32 - cx_ref).hypot(y as f32 - cy_ref);
+                        if best.map_or(true, |(bd, _, _)| dist < bd) {
+                            best = Some((dist, x, y));
+                        }
                     }
                 }
             }
@@ -788,12 +889,6 @@ fn segment_tracheobronchial_tree(
     }
 
     let Some((sx, sy, sz)) = seed else {
-        // Fallback for synthetic phantoms without superior trachea entry
-        for i in 0..total {
-            if body_mask[i] != 0 && hu_grid[i] <= -920 {
-                airways[i] = 1;
-            }
-        }
         return airways;
     };
 
@@ -813,7 +908,7 @@ fn segment_tracheobronchial_tree(
     });
 
     let mut grown = 0usize;
-    let z_carina_min = (nz as f32 * 0.42) as usize;
+    let z_carina_min = lz_min + (lung_h * 34) / 100;
     let mut lumen = vec![0u8; total];
 
     while let Some(node) = heap.pop() {
