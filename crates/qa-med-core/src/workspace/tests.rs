@@ -213,9 +213,10 @@ fn multi_study_append_and_close_preserve_existing_cts() {
     assert_eq!(snap1.studies.len(), 1);
     assert_eq!(snap1.layout, LayoutMode::Single);
     assert_eq!(snap1.viewports[0].series_id.as_deref(), Some("S01"));
+    let (key_a, _) = ws.volume_for_series(None).unwrap();
 
-    // Append CT B -> keeps CT A in tab bar, preserves Single layout (no forced side-by-side split!),
-    // and activates CT B tab in viewport 0!
+    // Append CT B (same SeriesInstanceUID as CT A, simulating anonymized hospital exports) ->
+    // keeps CT A in tab bar, activates CT B tab, and produces a strictly distinct volume_key!
     let snap2 = ws
         .open_path_with_mode(&s2.join("series_01_chest_ct_current"), true)
         .unwrap();
@@ -225,6 +226,11 @@ fn multi_study_append_and_close_preserve_existing_cts() {
     assert_eq!(
         snap2.active_study_uid.as_deref(),
         Some(snap2.studies[1].study_uid.as_str())
+    );
+    let (key_b, _) = ws.volume_for_series(None).unwrap();
+    assert_ne!(
+        key_a, key_b,
+        "distinct loaded studies with identical/anonymized SeriesInstanceUID must get unique volume keys"
     );
 
     // Switch back to CT A tab via switch_study

@@ -378,12 +378,7 @@ impl MedicalWorkspace {
             .or_else(|| g.series_order.first().cloned())?;
         let series = g.series_map.get(&sid)?;
         let vol = series.volume()?;
-        let mut h = 0xcbf29ce484222325u64;
-        for b in series.series_uid.as_bytes() {
-            h ^= *b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        Some((h.max(1), vol))
+        Some((series.unique_key.max(1), vol))
     }
 
     fn apply_export_mesh(&self, args: Value) -> Result<Value> {
@@ -628,8 +623,12 @@ impl WorkspaceInner {
         let Some(study) = self.studies.iter().find(|s| s.study_uid == study_uid) else {
             return;
         };
-        let study_sids: Vec<String> = study.series.iter().map(|s| s.series_id.clone()).collect();
-        let Some(primary_sid) = study_sids.first().cloned() else {
+        let Some(primary_sid) = study
+            .series
+            .iter()
+            .max_by_key(|s| s.slice_count)
+            .map(|s| s.series_id.clone())
+        else {
             return;
         };
 

@@ -561,8 +561,21 @@ impl ViewerApp {
                             json!({ "action": "set_window", "preset": "lung", "apply_all": true }),
                         );
                         self.analyzed_vol_key = 0;
-                        self.status = format!("已载入病例：{}", p.display());
+                        self.anatomy_meshes = None;
+                        self.nodules = Arc::new(Vec::new());
+                        self.selected_nodule = None;
+                        self.nodule_zoom_handle = None;
+                        self.params_3d.focus_world = None;
                         self.sync_from_workspace();
+                        if !self.nodules.is_empty() {
+                            self.focus_nodule(0);
+                        } else {
+                            self.status = format!(
+                                "已载入病例：{}（{} · 未检出显著孤立结节）",
+                                p.display(),
+                                self.volume_dims_label
+                            );
+                        }
                     }
                     Err(e) => self.status = format!("打开病例失败：{e}"),
                 }
@@ -573,7 +586,14 @@ impl ViewerApp {
                     self.status = format!("切换病例失败：{e}");
                 } else {
                     self.analyzed_vol_key = 0;
+                    self.anatomy_meshes = None;
+                    self.params_3d.focus_world = None;
                     self.sync_from_workspace();
+                    if !self.nodules.is_empty() {
+                        self.focus_nodule(0);
+                    } else {
+                        self.status = format!("已切换病例（{} · 未检出显著孤立结节）", self.volume_dims_label);
+                    }
                 }
             }
             Msg::CloseStudy(uid) => {
@@ -581,7 +601,12 @@ impl ViewerApp {
                     self.status = format!("关闭病例失败：{e}");
                 } else {
                     self.analyzed_vol_key = 0;
+                    self.anatomy_meshes = None;
+                    self.params_3d.focus_world = None;
                     self.sync_from_workspace();
+                    if !self.nodules.is_empty() {
+                        self.focus_nodule(0);
+                    }
                 }
             }
             Msg::SetThreeColumnMode(flag) => {

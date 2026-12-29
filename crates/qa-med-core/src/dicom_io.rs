@@ -3,7 +3,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+
+static NEXT_SERIES_KEY: AtomicU64 = AtomicU64::new(1);
+
+fn next_unique_series_key() -> u64 {
+    NEXT_SERIES_KEY.fetch_add(1, Ordering::Relaxed)
+}
 
 use anyhow::{Context, Result, bail};
 use dicom_core::{DataElement, DataDictionary, PrimitiveValue, Tag, VR};
@@ -90,6 +97,10 @@ pub struct LoadedSeries {
     pub series_number: i32,
     pub description: String,
     pub slices: Vec<DecodedSlice>,
+    /// Globally unique monotonic ID per loaded series instance so anonymized or
+    /// duplicate `SeriesInstanceUID`s across different folders can never collide
+    /// in CPU anatomy or WGPU mesh caches.
+    pub unique_key: u64,
     pub volume_cache: Arc<OnceLock<Option<Arc<crate::volume3d::Volume3d>>>>,
 }
 
@@ -612,7 +623,17 @@ pub fn load_path(raw_root: &Path) -> Result<LoadedCollection> {
     let mut series_map = HashMap::new();
     let mut series_order = Vec::new();
 
-    for (idx, ((_study_uid, _snum, _suid), mut slices)) in by_series.into_iter().enumerate() {
+    let mut series_vec: Vec<Vec<DecodedSlice>> = by_series.into_values().collect();
+    // Prefer the primary 3D thin-slice CT/MR volume (most slices first) over 1-2 slice
+    // Scout/Localizer/Topogram series when opening real multi-series hospital folders!
+    series_vec.sort_by(|a, b| {
+        b.len()
+            .cmp(&a.len())
+            .then_with(|| a[0].series_number.cmp(&b[0].series_number))
+            .then_with(|| a[0].series_uid.cmp(&b[0].series_uid))
+    });
+
+    for (idx, mut slices) in series_vec.into_iter().enumerate() {
         // Sort slices by physical Z coordinate (ascending), falling back to InstanceNumber.
         slices.sort_by(|a, b| {
             match (a.z_position(), b.z_position()) {
@@ -630,6 +651,7 @@ pub fn load_path(raw_root: &Path) -> Result<LoadedCollection> {
             series_number: first.series_number,
             description: first.series_description.clone(),
             slices,
+            unique_key: next_unique_series_key(),
             volume_cache: Arc::new(OnceLock::new()),
         };
         let summary = loaded.summary();
