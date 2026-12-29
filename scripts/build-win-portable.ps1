@@ -54,15 +54,15 @@ if ($DeepSeekModel) {
     Write-Host "Injecting built-in DeepSeek model: $DeepSeekModel" -ForegroundColor Yellow
 }
 
-Write-Host "`n[1/3] Compiling Release GUI (QuickDICOM.exe) & CLI/MCP (quickdicom.exe)..." -ForegroundColor Cyan
-cargo build --release --features gui -p quickdicom --bin QuickDICOM --bin quickdicom
+Write-Host "`n[1/3] Compiling Release GUI (QuickDICOM.exe) & CLI/MCP (quickdicom-cli.exe)..." -ForegroundColor Cyan
+cargo build --release --features gui -p quickdicom --bin QuickDICOM --bin quickdicom-cli
 if ($LASTEXITCODE -ne 0) {
     throw "cargo build failed with exit code $LASTEXITCODE"
 }
 
 $ReleaseDir = Join-Path $env:CARGO_TARGET_DIR "release"
 $GuiExe = Join-Path $ReleaseDir "QuickDICOM.exe"
-$CliExe = Join-Path $ReleaseDir "quickdicom.exe"
+$CliExe = Join-Path $ReleaseDir "quickdicom-cli.exe"
 if (-not (Test-Path $GuiExe)) { throw "Missing $GuiExe" }
 if (-not (Test-Path $CliExe)) { throw "Missing $CliExe" }
 
@@ -74,7 +74,7 @@ if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
 Copy-Item $GuiExe (Join-Path $StageDir "QuickDICOM.exe")
-Copy-Item $CliExe (Join-Path $StageDir "quickdicom.exe")
+Copy-Item $CliExe (Join-Path $StageDir "quickdicom-cli.exe")
 
 # Sidecar AI preset template (no secrets hardcoded; colleagues can rename to ai_preset.json)
 $PresetTemplate = @'
@@ -106,11 +106,11 @@ QuickDICOM v$Version — Windows 免安装绿色版
      方式 A：点击右上角「⚙ 模型设置」保存（或一键从本机 QuickAgent 导入）
      方式 B：把 ai_preset.example.json 重命名为 ai_preset.json 填入内网地址后与 exe 同目录分发
 
-3. 命令行与 MCP 服务（quickdicom.exe）
+3. 命令行与 MCP 服务（quickdicom-cli.exe）
    - 接入 Claude Code / Cursor / Codex / QuickAgent MCP：
-     command: quickdicom.exe, args: ["mcp"]
+     command: quickdicom-cli.exe, args: ["mcp"]
    - 导出毫米级 3D 打印骨骼 STL：
-     quickdicom.exe export-mesh <DICOM目录> --preset bone --out bone.stl
+     quickdicom-cli.exe export-mesh <DICOM目录> --preset bone --out bone.stl
 
 注：本软件仅用于科研、教学与辅助阅片，不替代执业医师的最终临床诊断。
 "@

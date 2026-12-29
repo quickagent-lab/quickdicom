@@ -1,5 +1,6 @@
 [package]
 name = "quickdicom"
+default-run = "quickdicom-cli"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -13,7 +14,7 @@ default = []
 gui = ["dep:iced", "dep:iced_runtime", "dep:qa-med-iced", "dep:rfd"]
 
 [[bin]]
-name = "quickdicom"
+name = "quickdicom-cli"
 path = "src/main.rs"
 
 [[bin]]
