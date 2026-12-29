@@ -1,19 +1,23 @@
 //! Real-time WGPU 3D medical volume viewport widget reusing `qa_3d_iced::OrientationCube`
-//! (`CubeLabels::ANATOMICAL`: A/P/L/R/S/I) and `qa_3d_iced::ProgressiveRefineState`.
+//! (`CubeLabels::ANATOMICAL`: A/P/L/R/S/I), `ProgressiveRefineState`, and interactive
+//! 3D screen-space Nodule Callout Pins (`N01 .. N05`).
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use iced::mouse;
 use iced::wgpu;
-use iced::widget::canvas::{self, Action as CanvasAction, Canvas, Event as CanvasEvent, Frame, Geometry};
+use iced::widget::canvas::{
+    self, Action as CanvasAction, Canvas, Event as CanvasEvent, Frame, Geometry, Path, Stroke, Text,
+};
 use iced::widget::shader::{self, Action as ShaderAction, Pipeline, Primitive, Viewport};
 use iced::widget::stack;
-use iced::{Element, Event, Length, Point, Rectangle, Renderer, Theme};
+use iced::{Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme};
 use qa_3d_core::{Camera3D, StandardView};
 use qa_3d_iced::{CubeLabels, OrientationCube, ProgressiveRefineState, ViewportDragKind};
+use qa_med_core::anatomy::DetectedNodule;
 use qa_med_core::volume3d::Volume3d;
-use qa_med_renderer::{MedicalVolumePipeline, VolumeRenderParams};
+use qa_med_renderer::{MedicalVolumePipeline, VolumeRenderParams, layout_nodule_callouts};
 
 /// Interactive events emitted by the reusable 3D medical volume viewport.
 #[derive(Debug, Clone)]
@@ -22,6 +26,7 @@ pub enum VolumeViewportEvent {
     Pan { dx: f32, dy: f32 },
     Zoom { delta: f32 },
     SnapAnatomicalView(StandardView),
+    SelectNodule(usize),
 }
 
 pub struct MedicalVolumeGpuPipeline(MedicalVolumePipeline);
@@ -35,6 +40,7 @@ impl Pipeline for MedicalVolumeGpuPipeline {
 #[derive(Debug)]
 pub struct MedicalVolumePrimitive {
     volume: Arc<Volume3d>,
+    labels: Option<Arc<Vec<u8>>>,
     volume_key: u64,
     params: VolumeRenderParams,
 }
@@ -51,7 +57,13 @@ impl Primitive for MedicalVolumePrimitive {
         _viewport: &Viewport,
     ) {
         let aspect = (bounds.width / bounds.height.max(1.0)).max(0.1);
-        pipeline.0.ensure_volume(device, queue, &self.volume, self.volume_key);
+        pipeline.0.ensure_volume_with_labels(
+            device,
+            queue,
+            &self.volume,
+            self.labels.as_deref().map(|v| v.as_slice()),
+            self.volume_key,
+        );
         pipeline.0.update_params(queue, &self.params, aspect);
     }
 
@@ -75,6 +87,7 @@ impl Primitive for MedicalVolumePrimitive {
 
 struct MedicalVolumeShaderProgram<M> {
     volume: Arc<Volume3d>,
+    labels: Option<Arc<Vec<u8>>>,
     volume_key: u64,
     params: VolumeRenderParams,
     signature: u64,
@@ -119,6 +132,7 @@ impl<M: 'static> shader::Program<M> for MedicalVolumeShaderProgram<M> {
         params.refined = state.should_refine(self.signature);
         MedicalVolumePrimitive {
             volume: Arc::clone(&self.volume),
+            labels: self.labels.as_ref().map(Arc::clone),
             volume_key: self.volume_key,
             params,
         }
@@ -134,6 +148,10 @@ struct OverlayState {
 
 struct AnatomicalOverlay<F> {
     camera: Camera3D,
+    nodules: Arc<Vec<DetectedNodule>>,
+    selected_nodule: Option<usize>,
+    show_callouts: bool,
+    explode_factor: f32,
     on_event: F,
 }
 
@@ -150,6 +168,7 @@ where
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<CanvasAction<M>> {
+        let local_rect = Rectangle::with_size(bounds.size());
         let cube = OrientationCube::new(self.camera)
             .with_labels(CubeLabels::ANATOMICAL)
             .with_bottom_offset(18.0);
@@ -157,13 +176,37 @@ where
         match event {
             CanvasEvent::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let pos = cursor.position_in(bounds)?;
-                if let Some(view) = cube.hit(bounds, pos) {
+                if let Some(view) = cube.hit(local_rect, pos) {
                     return Some(
                         CanvasAction::publish((self.on_event)(
                             VolumeViewportEvent::SnapAnatomicalView(view),
                         ))
                         .and_capture(),
                     );
+                }
+                if self.show_callouts && !self.nodules.is_empty() {
+                    let callouts = layout_nodule_callouts(
+                        &self.camera,
+                        &self.nodules,
+                        self.explode_factor,
+                        bounds.width,
+                        bounds.height,
+                    );
+                    for c in &callouts {
+                        let rect = Rectangle::new(
+                            Point::new(c.label_px[0], c.label_px[1]),
+                            Size::new(118.0, 24.0),
+                        );
+                        let near_anchor = pos.distance(Point::new(c.anchor_px[0], c.anchor_px[1])) < 14.0;
+                        if rect.contains(pos) || near_anchor {
+                            return Some(
+                                CanvasAction::publish((self.on_event)(
+                                    VolumeViewportEvent::SelectNodule(c.index),
+                                ))
+                                .and_capture(),
+                            );
+                        }
+                    }
                 }
                 state.drag = Some(ViewportDragKind::Orbit);
                 state.last_pos = Some(pos);
@@ -192,7 +235,7 @@ where
                 }
                 let hovered = cursor
                     .position_in(bounds)
-                    .and_then(|pos| cube.hit(bounds, pos));
+                    .and_then(|pos| cube.hit(local_rect, pos));
                 if hovered != state.hovered_face {
                     state.hovered_face = hovered;
                     return Some(CanvasAction::request_redraw());
@@ -235,6 +278,84 @@ where
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
+
+        // 1. 3D Nodule Callout Pins (left/right aligned medical atlas callouts)
+        if self.show_callouts && !self.nodules.is_empty() && bounds.width > 260.0 {
+            let callouts = layout_nodule_callouts(
+                &self.camera,
+                &self.nodules,
+                self.explode_factor,
+                bounds.width,
+                bounds.height,
+            );
+            for c in &callouts {
+                let is_sel = self.selected_nodule == Some(c.index);
+                let line_col = if is_sel {
+                    Color::from_rgb8(251, 191, 36)
+                } else {
+                    Color::from_rgba8(217, 152, 54, 0.80)
+                };
+                let box_bg = if is_sel {
+                    Color::from_rgba8(245, 158, 11, 0.92)
+                } else {
+                    Color::from_rgba8(14, 22, 36, 0.85)
+                };
+                let text_col = if is_sel {
+                    Color::from_rgb8(15, 23, 42)
+                } else {
+                    Color::from_rgb8(241, 245, 249)
+                };
+
+                let anchor = Point::new(c.anchor_px[0], c.anchor_px[1]);
+                let elbow = Point::new(c.elbow_px[0], c.elbow_px[1]);
+                let attach = Point::new(
+                    if c.on_right { c.label_px[0] } else { c.label_px[0] + 118.0 },
+                    c.label_px[1] + 12.0,
+                );
+
+                let leader = Path::new(|b| {
+                    b.move_to(anchor);
+                    b.line_to(elbow);
+                    b.line_to(attach);
+                });
+                frame.stroke(
+                    &leader,
+                    Stroke::default()
+                        .with_color(line_col)
+                        .with_width(if is_sel { 1.8 } else { 1.1 }),
+                );
+                frame.fill(
+                    &Path::circle(anchor, if is_sel { 6.5 } else { 4.5 }),
+                    Color::from_rgba8(251, 182, 36, 0.35),
+                );
+                frame.fill(
+                    &Path::circle(anchor, if is_sel { 3.5 } else { 2.6 }),
+                    Color::from_rgb8(254, 240, 138),
+                );
+
+                let box_tl = Point::new(c.label_px[0], c.label_px[1]);
+                let box_sz = Size::new(118.0, 24.0);
+                let pill = Path::rounded_rectangle(box_tl, box_sz, 5.0.into());
+                frame.fill(&pill, box_bg);
+                frame.stroke(
+                    &pill,
+                    Stroke::default()
+                        .with_color(line_col)
+                        .with_width(if is_sel { 1.5 } else { 1.0 }),
+                );
+                frame.fill_text(Text {
+                    content: format!("{}  {:.1} mm", c.id, c.diameter_mm),
+                    position: Point::new(box_tl.x + 59.0, box_tl.y + 12.0),
+                    color: text_col,
+                    size: iced::Pixels(11.0),
+                    align_x: iced::alignment::Horizontal::Center.into(),
+                    align_y: iced::alignment::Vertical::Center,
+                    ..Text::default()
+                });
+            }
+        }
+
+        // 2. Shared Anatomical Orientation Cube (`A / P / L / R / S / I`)
         let cube = OrientationCube::new(self.camera)
             .with_labels(CubeLabels::ANATOMICAL)
             .with_bottom_offset(18.0);
@@ -250,20 +371,26 @@ where
 /// Configuration wrapper for embedding a real-time WGPU 3D DICOM volume viewport in any Iced app.
 pub struct VolumeViewportWidget {
     pub volume: Arc<Volume3d>,
+    pub labels: Option<Arc<Vec<u8>>>,
+    pub nodules: Arc<Vec<DetectedNodule>>,
+    pub selected_nodule: Option<usize>,
+    pub show_callouts: bool,
     pub volume_key: u64,
     pub params: VolumeRenderParams,
     pub signature: u64,
 }
 
-/// Render a real-time WGPU 3D medical volume viewport layered with the shared `qa-3d-iced`
-/// Anatomical Orientation Cube (`A / P / L / R / S / I`) and Studio3D-consistent camera controls.
+/// Render a real-time WGPU 3D medical volume viewport layered with interactive 3D Nodule Callouts
+/// and the shared `qa-3d-iced` Anatomical Orientation Cube (`A / P / L / R / S / I`).
 pub fn volume_3d_view<'a, M: 'static>(
     cfg: VolumeViewportWidget,
     on_event: impl Fn(VolumeViewportEvent) -> M + 'a,
 ) -> Element<'a, M> {
     let camera = cfg.params.camera;
+    let explode_factor = cfg.params.explode_factor;
     let shader_layer = iced::widget::shader(MedicalVolumeShaderProgram {
         volume: cfg.volume,
+        labels: cfg.labels,
         volume_key: cfg.volume_key,
         params: cfg.params,
         signature: cfg.signature,
@@ -272,9 +399,16 @@ pub fn volume_3d_view<'a, M: 'static>(
     .width(Length::Fill)
     .height(Length::Fill);
 
-    let overlay_layer = Canvas::new(AnatomicalOverlay { camera, on_event })
-        .width(Length::Fill)
-        .height(Length::Fill);
+    let overlay_layer = Canvas::new(AnatomicalOverlay {
+        camera,
+        nodules: cfg.nodules,
+        selected_nodule: cfg.selected_nodule,
+        show_callouts: cfg.show_callouts,
+        explode_factor,
+        on_event,
+    })
+    .width(Length::Fill)
+    .height(Length::Fill);
 
     stack![shader_layer, overlay_layer]
         .width(Length::Fill)

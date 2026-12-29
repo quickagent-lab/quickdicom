@@ -22,15 +22,19 @@
 
 ## Visual Showcase · 实机渲染效果
 
-All images below were generated directly by `cargo run --release -p quickdicom -- demo` from the built-in synthetic Chest CT phantom (zero external DICOM files required):
+All images below were generated directly by `cargo run --release -p quickdicom -- demo` from the built-in 96-slice HD Thoracic Anatomy CT phantom (zero external DICOM files or Python segmentation models required):
 
-| 2×2 Quad MPR + 3D Volume (`quad_mpr_3d.png`) | WGPU 3D Texture Bone (`wgpu_bone_3d.png`) |
+| Fresnel X-Ray Multi-Layer Thorax + 3D Callouts (`透视模式`) | Exploded Anatomy Layers + MPR Slice Plane (`结构拆解 + 切面联动`) |
 | :---: | :---: |
-| ![Quad MPR 3D](assets/showcase/quad_mpr_3d.png) | ![WGPU Bone 3D](assets/showcase/wgpu_bone_3d.png) |
+| ![Thorax X-Ray Annotated](assets/showcase/thorax_xray_annotated.png) | ![Thorax Exploded Layers](assets/showcase/thorax_exploded_layers.png) |
 
-| WGPU 3D Thorax + Front Clip (`wgpu_thorax_clip.png`) | Surface Nets Mesh → Quick3D Path Tracing (`quick3d_bone_pathtrace.png`) |
+| Nebula Luminous Mode (`星云模式`) | 96-Slice Quad MPR + 3D Volume (`四联 MPR+3D`) |
 | :---: | :---: |
-| ![WGPU Thorax Clip](assets/showcase/wgpu_thorax_clip.png) | ![Quick3D Path-Traced Bone](assets/showcase/quick3d_bone_pathtrace.png) |
+| ![Thorax Nebula 3D](assets/showcase/thorax_nebula_3d.png) | ![Quad MPR 3D](assets/showcase/quad_mpr_3d.png) |
+
+| Surface Nets Thoracic Skeleton → Quick3D BVH Path Tracing (`骨骼重建 → Quick3D 光追`) | WGPU R16Float Anti-Aliased Realistic Bone (`写实模式`) |
+| :---: | :---: |
+| ![Quick3D Path-Traced Skeleton](assets/showcase/quick3d_bone_pathtrace.png) | ![WGPU Bone 3D](assets/showcase/wgpu_bone_3d.png) |
 
 ---
 
@@ -43,9 +47,14 @@ Traditional open-source medical imaging stacks (3D Slicer, VTK, ITK, OHIF) requi
   - True 16-bit calibrated **Hounsfield Unit (HU)** pixel pipeline, clinical WL/WW presets (`lung`, `mediastinum`, `bone`, `brain`, `liver`, `angio`), pseudo-color LUTs, and real physical millimeter measurements (`ruler`, `RECIST`, `ROI ellipse/polygon`, `angle/Cobb`).
   - Orthogonal **MPR (Axial / Coronal / Sagittal)** with thick-slab **MIP / MinIP / Average** & synchronized 3D crosshairs.
   - One-click **PHI De-identification / Anonymization** exporting clean `.zip` archives.
-- **WGPU 27 Real-Time 3D Texture Volume Renderer (`qa-med-renderer`)**
-  - Uploads HU volumes once into a 3D Gaussian-filtered **`R16Float` 3D GPU texture** (`TextureDimension::D3`, zero 8-bit HU banding) with instant 1D Transfer Function LUT swapping (`bone`, `thorax`, `vessels`, `airways`, `soft_tissue`, `skin`), world-space isotropic gradients, **4× RGSS anti-aliasing**, and interactive front clip planes.
+- **WGPU 27 Multi-Layer 3D Semantic Volume Renderer (`qa-med-renderer`)**
+  - Uploads HU + real-time pure-Rust semantic anatomy segmentation (`qa-med-core::anatomy`) into a single **`Rg16Float` 3D GPU texture** (Gaussian-filtered 16-bit HU + exact nearest-texel semantic layer IDs for **Lung / Vessels / Airways / Heart / Bone / Nodules**).
+  - **3 Real-Time 3D Visual Modes**: **透视 (Fresnel X-Ray)** translucent anatomy, **写实 (Cinematic Blinn-Phong)** with 6 clinical LUTs, and **星云 (Nebula Glow)** — all with **4× RGSS anti-aliasing**, independent per-layer opacity sliders, live **Exploded View (`结构拆解`)**, **MPR Slice-Plane Overlay (`切面联动`)**, and **3D Nodule Callout Pins (`N01..N05`)**.
   - Automatic CPU `rayon` fallback for headless GPU-less cloud servers and CI pipelines.
+- **3-Column Thoracic Workbench GUI + One-Click AI Report (`quickdicom viewer`)**
+  - **Left**: Quantitative pulmonary nodule list (`N01..N05` with lobe, equivalent diameter `mm` & 3D volume `mm³`) + 6 colored anatomical layer opacity/visibility controls.
+  - **Center**: Full-height WGPU 3D stage with `透视 / 写实 / 星云` switcher, clickable 3D callout labels, shared `qa-3d-iced` **`A / P / L / R / S / I`** Anatomical Orientation Cube, Exploded View slider & STL export.
+  - **Right**: 1-Large-2-Small synchronized MPR (Axial + Coronal + Sagittal with live crosshair drag) + focused **Nodule Zoom Closeup Card**, plus top-right **「影像报告」** button powered by the embedded **Mini QuickAgent**.
 - **Surface Nets Isosurface Reconstruction → Quick3D Bridge**
   - Extracts watertight, Taubin-smoothed triangle meshes at any HU threshold (`qa_3d_core::MeshData`).
   - Exports **Binary STL** (exact physical millimeters for 3D-printed surgical guides), **GLB**, and **OBJ+MTL** directly compatible with **Quick3D** (for WGSL/BVH path tracing & implant clearance collision linting).

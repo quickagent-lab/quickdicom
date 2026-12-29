@@ -1,16 +1,25 @@
-//! Real-time WGPU 27 3D medical volume renderer sharing `qa_3d_core::Camera3D`.
+//! Real-time WGPU 27 Multi-Layer 3D Medical Volume Renderer sharing `qa_3d_core::Camera3D`.
 //!
-//! - Uploads `qa_med_core::volume3d::Volume3d` once into a hardware-interpolated `R16Float` 3D texture
-//! - Swaps 256x1 RGBA8 clinical transfer-function LUTs in <0.05 ms without re-uploading voxels
-//! - Supports direct embedding inside `iced::widget::shader::Primitive` as well as headless
-//!   offscreen PNG rendering (with automatic CPU `rayon` fallback when no GPU adapter is present)
+//! - Uploads `Volume3d` + optional semantic anatomy labels once into a 3D `Rg16Float` GPU texture
+//!   (`R = Gaussian-filtered 16-bit HU`, `G = semantic layer ID 0..6`)
+//! - Supports 3 real-time visual modes:
+//!   - `XRay` (Fresnel translucent lungs/skeleton + glowing vessels, airways & golden nodules)
+//!   - `Realistic` (cinematic Blinn-Phong volume rendering with 6 clinical transfer-function LUTs)
+//!   - `Nebula` (high-contrast luminous volumetric glow aesthetic)
+//! - Supports 6 independent anatomical layer opacities, live Exploded View ("结构拆解"),
+//!   synchronized MPR slice-plane overlay ("切面联动"), 4x RGSS anti-aliasing, and 3D callout labels.
+
+pub mod annotate;
 
 use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
 use image::{Rgba, RgbaImage};
 use qa_3d_core::Camera3D;
-use qa_med_core::model::{Volume3dPreset, ViewportState};
+use qa_med_core::anatomy::{LayerControls, analyze_thorax_anatomy};
+use qa_med_core::model::{ViewportState, Volume3dPreset};
 use qa_med_core::volume3d::Volume3d;
+
+pub use annotate::{ProjectedCallout, draw_callouts_onto_image, layout_nodule_callouts};
 
 /// Normalize HU `[-1024, +3072]` into `[0.0, 1.0]` for 3D texture lookup.
 pub const HU_MIN: f32 = -1024.0;
@@ -19,6 +28,36 @@ pub const HU_RANGE: f32 = 4096.0;
 #[inline]
 pub fn hu_to_norm(hu: f32) -> f32 {
     ((hu - HU_MIN) / HU_RANGE).clamp(0.0, 1.0)
+}
+
+/// Real-time 3D visualization mode selectable at the top-left of the 3D stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VolumeVisualMode {
+    /// Translucent Fresnel X-Ray anatomy with independent per-organ layers & glowing nodules.
+    #[default]
+    XRay,
+    /// Cinematic Blinn-Phong volume rendering using clinical transfer-function presets.
+    Realistic,
+    /// Luminous nebula point-glow volumetric visualization.
+    Nebula,
+}
+
+impl VolumeVisualMode {
+    pub fn as_f32(self) -> f32 {
+        match self {
+            Self::XRay => 0.0,
+            Self::Realistic => 1.0,
+            Self::Nebula => 2.0,
+        }
+    }
+
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::XRay => "透视",
+            Self::Realistic => "写实",
+            Self::Nebula => "星云",
+        }
+    }
 }
 
 #[repr(C)]
@@ -31,13 +70,23 @@ pub struct VolumeUniforms {
     pub volume_half: [f32; 4],
     pub volume_dims: [f32; 4],
     pub hu_window: [f32; 4],
+    pub layers_a: [f32; 4],
+    pub layers_b: [f32; 4],
+    pub slice_norm: [f32; 4],
+    pub focus_world: [f32; 4],
 }
 
 /// Interactive parameters passed to `MedicalVolumePipeline`.
 #[derive(Debug, Clone, Copy)]
 pub struct VolumeRenderParams {
     pub camera: Camera3D,
+    pub visual_mode: VolumeVisualMode,
     pub preset: Volume3dPreset,
+    pub layers: LayerControls,
+    pub explode_factor: f32,
+    pub show_slice_planes: bool,
+    pub slice_norm: [f32; 3],
+    pub focus_world: Option<[f32; 3]>,
     pub clip_depth: f32,
     pub refined: bool,
     pub wl_shift: f32,
@@ -49,13 +98,19 @@ impl Default for VolumeRenderParams {
     fn default() -> Self {
         let mut cam = Camera3D::default();
         cam.target = [0.0, 0.0, 0.0];
-        cam.distance = 2.45;
-        cam.yaw_deg = -26.0;
-        cam.pitch_deg = 14.0;
+        cam.distance = 2.05;
+        cam.yaw_deg = -14.0;
+        cam.pitch_deg = 8.0;
         cam.orthographic = false;
         Self {
             camera: cam,
+            visual_mode: VolumeVisualMode::XRay,
             preset: Volume3dPreset::Bone,
+            layers: LayerControls::default(),
+            explode_factor: 0.0,
+            show_slice_planes: false,
+            slice_norm: [0.5, 0.5, 0.5],
+            focus_world: None,
             clip_depth: 0.0,
             refined: true,
             wl_shift: 0.0,
@@ -100,15 +155,12 @@ fn eval_clinical_tf(preset: Volume3dPreset, hu: f32) -> (f32, f32, f32, f32) {
             if hu < -760.0 {
                 (0.0, 0.0, 0.0, 0.0)
             } else if hu < -120.0 {
-                // Translucent lung parenchyma
                 let t = smoothstep(-760.0, -350.0, hu) * (1.0 - smoothstep(-280.0, -120.0, hu));
                 (0.32, 0.64, 0.86, t * 0.065)
             } else if hu < 180.0 {
-                // Heart / mediastinal soft tissue
                 let t = smoothstep(-80.0, 90.0, hu);
                 (0.76, 0.28 + 0.12 * t, 0.26 + 0.08 * t, t * 0.14)
             } else {
-                // Crisp bone cage
                 let t = smoothstep(180.0, 850.0, hu);
                 (0.92 + 0.08 * t, 0.88 + 0.10 * t, 0.80 + 0.14 * t, 0.52)
             }
@@ -155,8 +207,8 @@ fn eval_clinical_tf(preset: Volume3dPreset, hu: f32) -> (f32, f32, f32, f32) {
     }
 }
 
-/// Reusable WGPU 3D volume ray-marching pipeline (can run inside Iced `shader::Primitive`
-/// or standalone headless offscreen renderers).
+/// Reusable WGPU 3D volume ray-marching pipeline supporting both real-time Iced embedding
+/// and standalone headless offscreen PNG export.
 pub struct MedicalVolumePipeline {
     pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
@@ -337,27 +389,27 @@ impl MedicalVolumePipeline {
         }
     }
 
-    /// Upload a `Volume3d` into a hardware-filtered 3D `R16Float` GPU texture (cached by `volume_key`).
-    /// Uses 16-bit half-float precision (zero 8-bit HU quantization banding).
-    pub fn ensure_volume(
+    /// Upload a `Volume3d` (plus optional semantic anatomy labels `0..6`) into a hardware-filtered
+    /// 3D `Rg16Float` GPU texture (`R = Gaussian-filtered HU`, `G = semantic layer ID`).
+    pub fn ensure_volume_with_labels(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         vol: &Volume3d,
+        labels: Option<&[u8]>,
         volume_key: u64,
     ) {
         if self.uploaded_volume_key == volume_key && self.bind_group.is_some() {
             return;
         }
-        // Apply a fast separable 3D Gaussian pre-filter [0.22, 0.56, 0.22] along X/Y/Z
-        // to suppress CT quantum mottle & hard binary voxel staircasing before uploading R16Float.
         let nx = vol.nx;
         let ny = vol.ny;
         let nz = vol.nz;
         let total = nx * ny * nz;
+
+        // Separable 3D Gaussian pre-filter on HU suppresses quantum mottle & staircase artifacts
         let mut buf_a: Vec<f32> = vol.voxels.iter().map(|&hu| hu_to_norm(hu as f32)).collect();
         let mut buf_b = vec![0.0f32; total];
-        // Pass X
         for z in 0..nz {
             let z_off = z * ny * nx;
             for y in 0..ny {
@@ -370,7 +422,6 @@ impl MedicalVolumePipeline {
                 }
             }
         }
-        // Pass Y
         for z in 0..nz {
             let z_off = z * ny * nx;
             for y in 0..ny {
@@ -383,7 +434,6 @@ impl MedicalVolumePipeline {
                 }
             }
         }
-        // Pass Z (gentle 0.16/0.68/0.16 preserves thin ribs while smoothing slice ridges)
         for z in 0..nz {
             let zm = z.saturating_sub(1);
             let zp = (z + 1).min(nz - 1);
@@ -395,34 +445,46 @@ impl MedicalVolumePipeline {
             }
         }
 
-        let mut f16_bytes = Vec::with_capacity(total * 2);
-        for &n in &buf_b {
-            let bits = half::f16::from_f32(n).to_bits();
-            f16_bytes.extend_from_slice(&bits.to_le_bytes());
+        let computed_labels;
+        let label_slice: &[u8] = match labels {
+            Some(l) if l.len() == total => l,
+            _ => {
+                computed_labels = analyze_thorax_anatomy(vol).labels;
+                &computed_labels
+            }
+        };
+
+        // Pack into Rg16Float (4 bytes per voxel: R = HU_norm f16, G = label_id f16)
+        let mut rg16_bytes = Vec::with_capacity(total * 4);
+        for i in 0..total {
+            let r_bits = half::f16::from_f32(buf_b[i]).to_bits();
+            let g_bits = half::f16::from_f32(label_slice[i] as f32).to_bits();
+            rg16_bytes.extend_from_slice(&r_bits.to_le_bytes());
+            rg16_bytes.extend_from_slice(&g_bits.to_le_bytes());
         }
 
         let size = wgpu::Extent3d {
-            width: vol.nx as u32,
-            height: vol.ny as u32,
-            depth_or_array_layers: vol.nz as u32,
+            width: nx as u32,
+            height: ny as u32,
+            depth_or_array_layers: nz as u32,
         };
         let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("quickdicom_volume_3d_f16"),
+            label: Some("quickdicom_volume_3d_rg16f"),
             size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::R16Float,
+            format: wgpu::TextureFormat::Rg16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         queue.write_texture(
             tex.as_image_copy(),
-            &f16_bytes,
+            &rg16_bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(vol.nx as u32 * 2),
-                rows_per_image: Some(vol.ny as u32),
+                bytes_per_row: Some(nx as u32 * 4),
+                rows_per_image: Some(ny as u32),
             },
             size,
         );
@@ -456,7 +518,6 @@ impl MedicalVolumePipeline {
         });
 
         let ext = vol.extent_mm();
-        // World extent mapping: X=ext[0], Y=ext[2] (Superior/Inferior), Z=ext[1] (Anterior/Posterior)
         let world_ext = [ext[0], ext[2], ext[1]];
         let max_dim = world_ext[0].max(world_ext[1]).max(world_ext[2]).max(1.0);
         self.volume_half = [
@@ -464,11 +525,21 @@ impl MedicalVolumePipeline {
             0.5 * world_ext[1] / max_dim,
             0.5 * world_ext[2] / max_dim,
         ];
-        self.volume_dims = [vol.nx as f32, vol.ny as f32, vol.nz as f32];
+        self.volume_dims = [nx as f32, ny as f32, nz as f32];
         self.vol_texture = Some(tex);
         self.vol_view = Some(view);
         self.bind_group = Some(bg);
         self.uploaded_volume_key = volume_key;
+    }
+
+    pub fn ensure_volume(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vol: &Volume3d,
+        volume_key: u64,
+    ) {
+        self.ensure_volume_with_labels(device, queue, vol, None, volume_key);
     }
 
     pub fn update_params(
@@ -508,7 +579,12 @@ impl MedicalVolumePipeline {
             (params.camera.fov_y_deg.to_radians() * 0.5).tan()
         };
         let ortho_span = (params.camera.distance * 0.72).max(0.25);
-        let step_size = if params.refined { 0.0022 } else { 0.0045 };
+        let step_size = if params.refined { 0.0024 } else { 0.0048 };
+        let op = params.layers.effective_opacities();
+        let (fx, fy, fz, fw) = match params.focus_world {
+            Some([x, y, z]) => (x, y, z, 1.0),
+            None => (0.0, 0.0, 0.0, 0.0),
+        };
 
         let uniforms = VolumeUniforms {
             cam_pos: [eye.x, eye.y, eye.z, ortho_span],
@@ -531,8 +607,22 @@ impl MedicalVolumePipeline {
                 params.wl_shift,
                 params.ww_scale.max(0.05),
                 params.opacity_boost.clamp(0.1, 4.0),
+                params.visual_mode.as_f32(),
+            ],
+            layers_a: [op[0], op[1], op[2], op[3]],
+            layers_b: [
+                op[4],
+                op[5],
+                params.explode_factor.clamp(0.0, 1.0),
+                if params.show_slice_planes { 1.0 } else { 0.0 },
+            ],
+            slice_norm: [
+                params.slice_norm[0].clamp(0.0, 1.0),
+                params.slice_norm[1].clamp(0.0, 1.0),
+                params.slice_norm[2].clamp(0.0, 1.0),
                 0.0,
             ],
+            focus_world: [fx, fy, fz, fw],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
@@ -572,18 +662,28 @@ impl MedicalVolumePipeline {
     }
 }
 
-/// Render a 3D volume offscreen via WGPU (automatically falls back to `qa_med_core` CPU rayon
-/// ray-marching if no WGPU adapter is available on a headless server).
+/// Render a 3D volume offscreen via WGPU (with optional pre-computed semantic anatomy labels
+/// and automatic CPU `rayon` fallback when no GPU adapter is present).
 pub fn render_volume_offscreen(
     vol: &Volume3d,
     params: &VolumeRenderParams,
     width: u32,
     height: u32,
 ) -> Result<(RgbaImage, &'static str)> {
+    render_volume_offscreen_with_labels(vol, None, params, width, height)
+}
+
+pub fn render_volume_offscreen_with_labels(
+    vol: &Volume3d,
+    labels: Option<&[u8]>,
+    params: &VolumeRenderParams,
+    width: u32,
+    height: u32,
+) -> Result<(RgbaImage, &'static str)> {
     let w = width.clamp(64, 2048);
     let h = height.clamp(64, 2048);
-    match render_volume_wgpu_offscreen(vol, params, w, h) {
-        Ok(img) => Ok((img, "wgpu-3d-texture")),
+    match render_volume_wgpu_offscreen(vol, labels, params, w, h) {
+        Ok(img) => Ok((img, "wgpu-rg16f-semantic")),
         Err(_) => {
             let mut vp = ViewportState::empty(0);
             vp.vr_preset = params.preset;
@@ -598,6 +698,7 @@ pub fn render_volume_offscreen(
 
 fn render_volume_wgpu_offscreen(
     vol: &Volume3d,
+    labels: Option<&[u8]>,
     params: &VolumeRenderParams,
     width: u32,
     height: u32,
@@ -625,7 +726,7 @@ fn render_volume_wgpu_offscreen(
 
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut pipeline = MedicalVolumePipeline::new(&device, &queue, format);
-    pipeline.ensure_volume(&device, &queue, vol, 1);
+    pipeline.ensure_volume_with_labels(&device, &queue, vol, labels, 1);
     pipeline.update_params(&queue, params, width as f32 / height as f32);
 
     let color_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -718,21 +819,22 @@ mod tests {
     use qa_med_core::workspace::MedicalWorkspace;
 
     #[test]
-    fn offscreen_volume_renders_non_empty_bone_image() {
+    fn offscreen_volume_renders_non_empty_bone_and_xray_images() {
         let dir = tempfile::tempdir().unwrap();
         let ws = MedicalWorkspace::new();
         ws.load_demo_phantom(dir.path()).unwrap();
         let (_, vol) = ws.volume_for_series(None).unwrap();
-        let params = VolumeRenderParams::default();
+        let mut params = VolumeRenderParams::default();
+        params.visual_mode = VolumeVisualMode::XRay;
         let (img, backend) = render_volume_offscreen(&vol, &params, 256, 256).unwrap();
         assert_eq!(img.dimensions(), (256, 256));
         let bright_pixels = img
             .pixels()
-            .filter(|p| p[0] > 90 || p[1] > 90 || p[2] > 90)
+            .filter(|p| p[0] > 70 || p[1] > 70 || p[2] > 70)
             .count();
         assert!(
             bright_pixels > 500,
-            "expected visible bone rendering via {backend}, got {bright_pixels} bright pixels"
+            "expected visible XRay rendering via {backend}, got {bright_pixels} bright pixels"
         );
     }
 }

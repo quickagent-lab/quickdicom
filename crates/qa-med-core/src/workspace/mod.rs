@@ -281,6 +281,26 @@ impl MedicalWorkspace {
         Ok(self.snapshot())
     }
 
+    /// Generate (if not cached) and load the 96-slice HD Thoracic Anatomy CT phantom
+    /// featuring branching pulmonary vessels, trachea/bronchi, curved ribs/clavicles, heart & 5 nodules.
+    pub fn load_hd_thorax_phantom(&self, base_dir: &Path) -> Result<WorkspaceSnapshot> {
+        let demo_dir = base_dir.join("hd_thorax_ct_96");
+        let marker = demo_dir
+            .join("series_01_hd_thorax_thin")
+            .join("slice_096.dcm");
+        if !marker.exists() {
+            phantom::generate_hd_thorax_ct(&demo_dir)?;
+        }
+        let _ = self.open_path(&demo_dir)?;
+        let _ = self.apply_action(json!({
+            "action": "set_window",
+            "viewport": 0,
+            "preset": "lung",
+            "apply_all": true
+        }));
+        Ok(self.snapshot())
+    }
+
     /// Unified state mutation & query dispatch shared by both HTTP UI routes and AI tools.
     pub fn apply_action(&self, args: Value) -> Result<Value> {
         let action = args["action"]

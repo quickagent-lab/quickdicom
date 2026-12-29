@@ -11,6 +11,7 @@
 //! - Multi-viewport synchronized workspace with undo/redo & PHI anonymization (`workspace`)
 //! - Loopback Axum HTTP routes shared live between desktop UI and AI tools (`routes`)
 
+pub mod anatomy;
 pub mod dicom_io;
 pub mod isosurface;
 pub mod measure;
@@ -21,6 +22,10 @@ pub mod routes;
 pub mod volume3d;
 pub mod workspace;
 
+pub use anatomy::{
+    AnatomyAnalysis, AnatomyLayer, DetectedNodule, LayerControls, analyze_thorax_anatomy,
+    render_nodule_zoom_rgba,
+};
 pub use isosurface::{
     IsosurfaceOptions, IsosurfacePreset, IsosurfaceStats, build_quick3d_scene,
     export_mesh_stl_binary, export_volume_mesh, extract_isosurface,
