@@ -44,7 +44,7 @@ Traditional open-source medical imaging stacks (3D Slicer, VTK, ITK, OHIF) requi
   - Orthogonal **MPR (Axial / Coronal / Sagittal)** with thick-slab **MIP / MinIP / Average** & synchronized 3D crosshairs.
   - One-click **PHI De-identification / Anonymization** exporting clean `.zip` archives.
 - **WGPU 27 Real-Time 3D Texture Volume Renderer (`qa-med-renderer`)**
-  - Uploads HU volumes once into a hardware-interpolated **3D GPU texture** (`TextureDimension::D3`) with instant 1D Transfer Function LUT swapping (`bone`, `thorax`, `vessels`, `airways`, `soft_tissue`, `skin`), Blinn-Phong + rim clinical lighting, interleaved gradient noise jitter, and interactive front clip planes.
+  - Uploads HU volumes once into a 3D Gaussian-filtered **`R16Float` 3D GPU texture** (`TextureDimension::D3`, zero 8-bit HU banding) with instant 1D Transfer Function LUT swapping (`bone`, `thorax`, `vessels`, `airways`, `soft_tissue`, `skin`), world-space isotropic gradients, **4× RGSS anti-aliasing**, and interactive front clip planes.
   - Automatic CPU `rayon` fallback for headless GPU-less cloud servers and CI pipelines.
 - **Surface Nets Isosurface Reconstruction → Quick3D Bridge**
   - Extracts watertight, Taubin-smoothed triangle meshes at any HU threshold (`qa_3d_core::MeshData`).
@@ -73,9 +73,10 @@ quick3d (v0.2.0)
         │
 quickdicom
  ├── crates/qa-med-core       ──► DICOM IO, 16-bit HU, MPR/MIP, Measurements, PHI Anonymize, Surface Nets
- ├── crates/qa-med-renderer   ──► WGPU 27 3D-Texture Ray Marching + CPU rayon fallback
+ ├── crates/qa-med-renderer   ──► WGPU 27 R16Float 3D-Texture Ray Marching (4x RGSS SSAA) + CPU fallback
  ├── crates/qa-med-iced       ──► Native Iced WGPU 3D Medical Viewport (A/P/L/R/S/I cube & Orbit/Pan/Zoom)
- └── crates/quickdicom        ──► Single binary: CLI · MCP Server · Optional Standalone GUI (`--features gui`)
+ ├── crates/qa-mini-agent     ──► Reusable embeddable Mini QuickAgent (domain-only tools + Model Settings)
+ └── crates/quickdicom        ──► Single binary: CLI · MCP Server · Standalone AI Desktop GUI (`--features gui`)
 ```
 
 ---
@@ -138,6 +139,91 @@ Controls match Quick3D Studio: **LMB** Orbit (3D) / Drag Crosshair Sync (MPR) ·
 ```
 
 Available MCP tools: `dicom_open`, `dicom_state`, `dicom_set_window`, `dicom_set_mpr`, `dicom_set_3d`, `dicom_probe_hu`, `dicom_measure`, `dicom_capture`, `dicom_export_mesh`, `dicom_anonymize`.
+
+---
+
+## Building with Embedded Mini QuickAgent · 内置 Mini QuickAgent 打包与私域模型指南
+
+`QuickDICOM` ships with an in-process, domain-scoped **Mini QuickAgent** (`crates/qa-mini-agent`) that controls **only** QuickDICOM's medical imaging tools (zero shell / arbitrary filesystem access) and refreshes the 2D MPR & WGPU 3D viewports in real time.
+
+### A. Build an Internal / Hospital Edition with Pre-Wired Intranet Model (Zero Hardcoded Secrets)
+
+Never commit private intranet URLs or API keys into source code. Inject them cleanly at compile time:
+
+**Linux / macOS (bash):**
+```bash
+QA_BUILTIN_DEEPSEEK_URL="http://<company-or-hospital-intranet>/v1" \
+QA_BUILTIN_DEEPSEEK_KEY="<optional-api-key>" \
+QA_BUILTIN_DEEPSEEK_MODEL="deepseek-chat" \
+cargo build --release --features gui -p quickdicom
+```
+
+**Windows (PowerShell):**
+```powershell
+$env:QA_BUILTIN_DEEPSEEK_URL = "http://<company-or-hospital-intranet>/v1"
+$env:QA_BUILTIN_DEEPSEEK_KEY = "<optional-api-key>"
+$env:QA_BUILTIN_DEEPSEEK_MODEL = "deepseek-chat"
+cargo build --release --features gui -p quickdicom
+```
+
+The resulting single executable (`target/release/quickdicom` or `quickdicom.exe`) opens with the internal model ready out of the box — colleagues just double-click and start chatting. If opened outside the intranet, Mini QuickAgent detects the private endpoint and prompts the user to switch via **⚙ 模型设置**.
+
+### B. Portable Sidecar Config (`ai_preset.json`, No Recompile Needed)
+
+Place an `ai_preset.json` file beside the `quickdicom` binary (ideal for distributing green packages across different departments/hospitals):
+
+```json
+{
+  "preset": "builtin_company_deep_seek",
+  "display_name": "内置 DeepSeek (公司内网)",
+  "base_url": "http://10.x.x.x:8000/v1",
+  "api_key": "",
+  "model": "deepseek-chat",
+  "enable_vision": false,
+  "max_tokens": 4096,
+  "temperature": 0.2,
+  "intranet_only": true
+}
+```
+
+### C. Model Configuration Resolution Order
+
+| Priority | Source | Notes |
+| :---: | :--- | :--- |
+| 1 | User-saved `mini_agent.json` | Saved by **⚙ 模型设置** (`~/.config/quickdicom/mini_agent.json` on Linux, `%APPDATA%\quickdicom\mini_agent.json` on Windows, `~/Library/Application Support/quickdicom/mini_agent.json` on macOS) |
+| 2 | Runtime env overrides | `QA_MINI_BASE_URL`, `QA_MINI_API_KEY`, `QA_MINI_MODEL` |
+| 3 | Sidecar `ai_preset.json` | Placed next to the executable or working directory |
+| 4 | Compile-time built-in env | `QA_BUILTIN_DEEPSEEK_URL`, `QA_BUILTIN_DEEPSEEK_KEY`, `QA_BUILTIN_DEEPSEEK_MODEL` |
+| 5 | Existing QuickAgent install | Auto-imports DeepSeek from local QuickAgent `providers.yml` (also triggerable via one-click button in **⚙ 模型设置**) |
+| 6 | Default presets | Switchable in UI between Company DeepSeek, DeepSeek Official, Local Ollama (`http://127.0.0.1:11434/v1`), OpenAI-compatible, or Custom |
+
+### D. Reuse `qa-mini-agent` in Your Own Vertical Rust App
+
+Any Rust application (3D, CAD, Office, Audio, Scientific UI) can embed the same Mini QuickAgent in ~20 lines by implementing `qa_mini_agent::MiniAgentDomain`:
+
+```rust
+use anyhow::Result;
+use qa_mini_agent::{MiniAgentDomain, ToolOutput};
+use serde_json::{Value, json};
+
+struct MyAppDomain { /* Arc<MyAppState> */ }
+
+impl MiniAgentDomain for MyAppDomain {
+    fn domain_name(&self) -> &str { "MyApp AI Assistant" }
+    fn system_prompt(&self) -> String { "You control MyApp strictly through its safe domain tools.".into() }
+    fn tool_definitions(&self) -> Vec<Value> {
+        vec![json!({
+            "name": "my_tool",
+            "description": "Mutate live MyApp state",
+            "inputSchema": { "type": "object", "properties": {} }
+        })]
+    }
+    fn execute_tool(&self, name: &str, args: Value) -> Result<ToolOutput> {
+        // Mutate shared state in-process; return mutated_state = true so the UI refreshes immediately
+        Ok(ToolOutput::text_only(format!("Executed {name} with {args}"), true))
+    }
+}
+```
 
 ---
 
