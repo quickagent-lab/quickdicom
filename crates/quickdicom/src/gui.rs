@@ -28,8 +28,9 @@ use qa_med_iced::{VolumeViewportEvent, VolumeViewportWidget, volume_3d_view};
 use qa_med_renderer::{AnatomyColorPalette, VolumeRenderParams, VolumeVisualMode};
 use qa_mini_agent::{
     AgentTurnOutcome, AttachmentKind, ChatAttachment, ChatMessage, ChatRole, MiniModelConfig,
-    ModelPresetKind, import_deepseek_from_quickagent, load_attachment_from_path, load_model_config,
-    run_agent_turn_with_attachments, save_model_config, test_model_connection,
+    ModelPresetKind, fetch_available_models, import_deepseek_from_quickagent,
+    load_attachment_from_path, load_model_config, run_agent_turn_with_attachments,
+    save_model_config, test_model_connection,
 };
 use serde_json::json;
 
@@ -82,6 +83,7 @@ pub enum Msg {
     SetColorPalette(AnatomyColorPalette),
     SetExplodeFactor(f32),
     ToggleSlicePlanes,
+    Toggle3dCrosshair,
     ToggleCallouts,
     GenerateAiReport,
     // 2D / MPR interactive viewport
@@ -116,6 +118,9 @@ pub enum Msg {
     ModelNameChanged(String),
     ModelToggleVision(bool),
     ModelToggleRevealKey,
+    ModelFetchList,
+    ModelFetchFinished(Result<Vec<String>, String>),
+    ModelPickFetched(String),
     ModelTestConnection,
     ModelTestFinished(Result<String, String>),
     ModelSaveConfig,
@@ -302,6 +307,9 @@ struct ViewerApp {
     selected_nodule: Option<usize>,
     nodule_zoom_handle: Option<image::Handle>,
     show_callouts: bool,
+    show_3d_crosshair: bool,
+    crosshair_world: Option<[f32; 3]>,
+    crosshair_hu: Option<f32>,
     three_column_mode: bool,
     inspector_tab: InspectorTab,
     params_3d: VolumeRenderParams,
@@ -313,6 +321,8 @@ struct ViewerApp {
     show_model_settings: bool,
     reveal_key: bool,
     testing_conn: bool,
+    fetching_models: bool,
+    fetched_models: Vec<String>,
     conn_status: Option<(bool, String)>,
     ai_messages: Vec<ChatMessage>,
     ai_attachments: Vec<ChatAttachment>,
@@ -350,6 +360,9 @@ impl ViewerApp {
             selected_nodule: None,
             nodule_zoom_handle: None,
             show_callouts: true,
+            show_3d_crosshair: true,
+            crosshair_world: None,
+            crosshair_hu: None,
             three_column_mode: true,
             inspector_tab: InspectorTab::Findings,
             params_3d: VolumeRenderParams::default(),
@@ -361,6 +374,8 @@ impl ViewerApp {
             show_model_settings: false,
             reveal_key: false,
             testing_conn: false,
+            fetching_models: false,
+            fetched_models: Vec::new(),
             conn_status: None,
             ai_messages: Vec::new(),
             ai_attachments: Vec::new(),
@@ -438,10 +453,39 @@ impl ViewerApp {
         self.sync_from_workspace();
     }
 
+    fn refresh_crosshair_3d(&mut self) {
+        let Some((_, ref vol)) = self.volume else {
+            self.crosshair_world = None;
+            self.crosshair_hu = None;
+            return;
+        };
+        let nx = self.snapshot.crosshair_norm[0].clamp(0.0, 1.0) as f32;
+        let ny = self.snapshot.crosshair_norm[1].clamp(0.0, 1.0) as f32;
+        let nz = self.snapshot.crosshair_norm[2].clamp(0.0, 1.0) as f32;
+        let ext = vol.extent_mm();
+        let world_ext = [ext[0], ext[2], ext[1]];
+        let max_dim = world_ext[0].max(world_ext[1]).max(world_ext[2]).max(1.0);
+        let half_w = [
+            0.5 * world_ext[0] / max_dim,
+            0.5 * world_ext[1] / max_dim,
+            0.5 * world_ext[2] / max_dim,
+        ];
+        self.crosshair_world = Some([
+            (nx * 2.0 - 1.0) * half_w[0],
+            (nz * 2.0 - 1.0) * half_w[1],
+            (1.0 - ny * 2.0) * half_w[2],
+        ]);
+        let fx = nx * vol.nx.saturating_sub(1) as f32;
+        let fy = ny * vol.ny.saturating_sub(1) as f32;
+        let fz = nz * vol.nz.saturating_sub(1) as f32;
+        self.crosshair_hu = Some(vol.sample_trilinear(fx, fy, fz));
+    }
+
     fn sync_from_workspace(&mut self) {
         self.snapshot = self.workspace.snapshot();
         self.volume = self.workspace.volume_for_series(None);
         self.refresh_anatomy_if_needed();
+        self.refresh_crosshair_3d();
         self.params_3d.slice_norm = [
             self.snapshot.crosshair_norm[0] as f32,
             self.snapshot.crosshair_norm[1] as f32,
@@ -657,6 +701,9 @@ impl ViewerApp {
                 self.params_3d.show_slice_planes = !self.params_3d.show_slice_planes;
                 self.revision_3d = self.revision_3d.wrapping_add(1);
             }
+            Msg::Toggle3dCrosshair => {
+                self.show_3d_crosshair = !self.show_3d_crosshair;
+            }
             Msg::ToggleCallouts => {
                 self.show_callouts = !self.show_callouts;
             }
@@ -705,7 +752,33 @@ impl ViewerApp {
                     "click_norm_x": norm_x,
                     "click_norm_y": norm_y
                 }));
+                self.show_3d_crosshair = true;
                 self.sync_from_workspace();
+
+                // Synchronize with right-side Nodule Findings if clicked near a detected lesion
+                if let Some((_, ref vol)) = self.volume {
+                    let ext = vol.extent_mm();
+                    let cn = self.snapshot.crosshair_norm;
+                    let mut nearest: Option<(usize, f32)> = None;
+                    for (idx, n) in self.nodules.iter().enumerate() {
+                        let dx = (cn[0] as f32 - n.center_norm[0]) * ext[0];
+                        let dy = (cn[1] as f32 - n.center_norm[1]) * ext[1];
+                        let dz = (cn[2] as f32 - n.center_norm[2]) * ext[2];
+                        let d_mm = (dx * dx + dy * dy + dz * dz).sqrt();
+                        if d_mm <= 18.0 && nearest.map_or(true, |(_, bd)| d_mm < bd) {
+                            nearest = Some((idx, d_mm));
+                        }
+                    }
+                    if let Some((idx, _)) = nearest {
+                        self.selected_nodule = Some(idx);
+                        self.refresh_nodule_zoom();
+                    }
+                    if let Some(hu) = self.crosshair_hu {
+                        let z_idx = self.snapshot.viewports[0].slice_index + 1;
+                        let z_cnt = self.snapshot.viewports[0].slice_count.max(1);
+                        self.status = format!("MPR ↔ 3D 同步定位 · 横断面 {z_idx}/{z_cnt} · 密度 {hu:.0} HU");
+                    }
+                }
             }
             Msg::DragWindow {
                 viewport,
@@ -932,11 +1005,13 @@ impl ViewerApp {
                 if self.show_model_settings {
                     self.draft_config = self.ai_config.clone();
                     self.conn_status = None;
+                    self.fetched_models.clear();
                 }
             }
             Msg::ModelSelectPreset(preset) => {
                 self.draft_config = MiniModelConfig::for_preset(preset);
                 self.conn_status = None;
+                self.fetched_models.clear();
             }
             Msg::ModelImportQuickAgent => {
                 if let Some(imported) = import_deepseek_from_quickagent() {
@@ -962,6 +1037,54 @@ impl ViewerApp {
             Msg::ModelNameChanged(v) => self.draft_config.model = v,
             Msg::ModelToggleVision(v) => self.draft_config.enable_vision = v,
             Msg::ModelToggleRevealKey => self.reveal_key = !self.reveal_key,
+            Msg::ModelFetchList => {
+                if self.fetching_models {
+                    return Task::none();
+                }
+                self.fetching_models = true;
+                self.conn_status = None;
+                let cfg = self.draft_config.clone();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            fetch_available_models(&cfg).map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Msg::ModelFetchFinished,
+                );
+            }
+            Msg::ModelFetchFinished(res) => {
+                self.fetching_models = false;
+                match res {
+                    Ok(models) => {
+                        let count = models.len();
+                        let cur = self.draft_config.model.trim().to_string();
+                        if !models.iter().any(|m| m == &cur)
+                            && let Some(first) = models.first()
+                        {
+                            self.draft_config.model = first.clone();
+                            self.conn_status = Some((
+                                true,
+                                format!("已获取 {count} 个模型，并自动填入「{first}」"),
+                            ));
+                        } else {
+                            self.conn_status =
+                                Some((true, format!("已获取 {count} 个可用模型，点击上方标签可一键切换")));
+                        }
+                        self.fetched_models = models;
+                    }
+                    Err(e) => {
+                        self.fetched_models.clear();
+                        self.conn_status = Some((false, e));
+                    }
+                }
+            }
+            Msg::ModelPickFetched(model_id) => {
+                self.draft_config.model = model_id.clone();
+                self.conn_status = Some((true, format!("已选择模型：{model_id}（记得点击保存并生效）")));
+            }
             Msg::ModelTestConnection => {
                 if self.testing_conn {
                     return Task::none();
@@ -1181,6 +1304,12 @@ impl ViewerApp {
                     nodules: Arc::clone(&self.nodules),
                     selected_nodule: self.selected_nodule,
                     show_callouts: self.show_callouts,
+                    crosshair_world: if self.show_3d_crosshair {
+                        self.crosshair_world
+                    } else {
+                        None
+                    },
+                    crosshair_hu: self.crosshair_hu,
                     volume_key: vol_key,
                     params: self.params_3d,
                     signature: self.revision_3d,
@@ -1307,6 +1436,7 @@ impl ViewerApp {
                 .step(0.02_f32)
                 .width(86),
             space::horizontal(),
+            icon_pill_btn("3D 准星", Msg::Toggle3dCrosshair, self.show_3d_crosshair),
             icon_pill_btn("切面联动", Msg::ToggleSlicePlanes, self.params_3d.show_slice_planes),
             icon_pill_btn("3D 标注", Msg::ToggleCallouts, self.show_callouts),
         ]
@@ -1491,6 +1621,8 @@ impl ViewerApp {
             running: self.ai_running,
             reveal_key: self.reveal_key,
             testing_conn: self.testing_conn,
+            fetching_models: self.fetching_models,
+            fetched_models: &self.fetched_models,
             conn_status: self.conn_status.as_ref(),
         };
 
@@ -1545,6 +1677,8 @@ impl ViewerApp {
                 running: self.ai_running,
                 reveal_key: self.reveal_key,
                 testing_conn: self.testing_conn,
+                fetching_models: self.fetching_models,
+                fetched_models: &self.fetched_models,
                 conn_status: self.conn_status.as_ref(),
             };
             stack![main_layout, view_model_settings_modal(modal_state)]

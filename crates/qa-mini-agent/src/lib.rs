@@ -21,5 +21,5 @@ pub use config::{
 };
 pub use engine::{
     AgentTurnOutcome, ChatMessage, ChatRole, MiniAgentDomain, ToolOutput, ToolTrace,
-    run_agent_turn, run_agent_turn_with_attachments, test_model_connection,
+    fetch_available_models, run_agent_turn, run_agent_turn_with_attachments, test_model_connection,
 };

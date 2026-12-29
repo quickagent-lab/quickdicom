@@ -177,6 +177,18 @@ impl MiniModelConfig {
         }
     }
 
+    /// Normalize the OpenAI-compatible models list endpoint URL (`.../models`).
+    pub fn models_url(&self) -> String {
+        let base = self.base_url.trim().trim_end_matches('/');
+        if let Some(prefix) = base.strip_suffix("/chat/completions") {
+            format!("{prefix}/models")
+        } else if base.ends_with("/models") {
+            base.to_string()
+        } else {
+            format!("{base}/models")
+        }
+    }
+
     pub fn is_configured(&self) -> bool {
         !self.base_url.trim().is_empty() && !self.model.trim().is_empty()
     }

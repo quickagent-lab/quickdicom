@@ -19,6 +19,8 @@ pub struct MiniAiUiState<'a> {
     pub running: bool,
     pub reveal_key: bool,
     pub testing_conn: bool,
+    pub fetching_models: bool,
+    pub fetched_models: &'a [String],
     pub conn_status: Option<&'a (bool, String)>,
 }
 
@@ -483,6 +485,42 @@ pub fn view_model_settings_modal<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> 
         space().height(0).into()
     };
 
+    let fetched_models_el: Element<'a, Msg> = if st.fetched_models.is_empty() {
+        space().height(0).into()
+    } else {
+        let mut grid = column![
+            text(format!("已获取 {} 个可用模型（点击即可选用）：", st.fetched_models.len()))
+                .size(10.5)
+                .color(EMERALD_SOFT)
+        ]
+        .spacing(5);
+        for chunk in st.fetched_models.chunks(3) {
+            let mut r = row![].spacing(6);
+            for id in chunk {
+                let active = d.model.trim() == id.as_str();
+                r = r.push(icon_pill_btn(
+                    id.as_str(),
+                    Msg::ModelPickFetched(id.clone()),
+                    active,
+                ));
+            }
+            grid = grid.push(r);
+        }
+        container(grid)
+            .padding([7, 9])
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(BG_CANVAS)),
+                border: Border {
+                    radius: 8.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba8(16, 185, 129, 0.25),
+                },
+                ..Default::default()
+            })
+            .into()
+    };
+
     let card = container(
         column![
             row![
@@ -526,14 +564,24 @@ pub fn view_model_settings_modal<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> 
             ]
             .spacing(4),
             column![
-                text("Model Name（模型 ID）").size(11).color(FG_MUTED),
+                row![
+                    text("Model Name（模型 ID）").size(11).color(FG_MUTED),
+                    space::horizontal(),
+                    icon_pill_btn(
+                        if st.fetching_models { "获取中…" } else { "获取模型" },
+                        Msg::ModelFetchList,
+                        !st.fetched_models.is_empty(),
+                    ),
+                ]
+                .align_y(Alignment::Center),
                 text_input("deepseek-chat", &d.model)
                     .on_input(Msg::ModelNameChanged)
                     .padding([8, 11])
                     .size(12)
                     .style(modal_input_style),
+                fetched_models_el,
             ]
-            .spacing(4),
+            .spacing(5),
             row![
                 checkbox(d.enable_vision)
                     .label("开启多模态看图（发送截图给视觉模型，纯文本 DeepSeek 建议关闭）")

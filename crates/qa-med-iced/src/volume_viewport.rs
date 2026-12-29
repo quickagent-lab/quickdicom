@@ -13,7 +13,7 @@ use iced::widget::canvas::{
 use iced::widget::shader::{self, Action as ShaderAction, Pipeline, Primitive, Viewport};
 use iced::widget::stack;
 use iced::{Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme};
-use qa_3d_core::{Camera3D, StandardView};
+use qa_3d_core::{Camera3D, StandardView, Vec3};
 use qa_3d_iced::{CubeLabels, OrientationCube, ProgressiveRefineState, ViewportDragKind};
 use qa_med_core::anatomy::{DetectedNodule, analyze_thorax_anatomy};
 use qa_med_core::anatomy_mesh::{AnatomyMeshSet, extract_anatomy_meshes};
@@ -68,8 +68,11 @@ impl Primitive for MedicalVolumePrimitive {
         viewport: &Viewport,
     ) {
         let scale = viewport.scale_factor().max(1.0);
-        let phys_w = (bounds.width * scale).round().max(16.0) as u32;
-        let phys_h = (bounds.height * scale).round().max(16.0) as u32;
+        // Interactive drag renders at 0.58x internal resolution (~3x faster on software/integrated GPUs),
+        // then snaps cleanly back to full 1.0x native 4x MSAA 160ms after releasing the mouse!
+        let quality = if self.params.refined { 1.0 } else { 0.58 };
+        let phys_w = (bounds.width * scale * quality).round().max(16.0) as u32;
+        let phys_h = (bounds.height * scale * quality).round().max(16.0) as u32;
         let aspect = (bounds.width / bounds.height.max(1.0)).max(0.1);
 
         if let Some(ref m) = self.meshes {
@@ -186,6 +189,8 @@ struct AnatomicalOverlay<F> {
     nodules: Arc<Vec<DetectedNodule>>,
     selected_nodule: Option<usize>,
     show_callouts: bool,
+    crosshair_world: Option<[f32; 3]>,
+    crosshair_hu: Option<f32>,
     explode_factor: f32,
     on_event: F,
 }
@@ -391,7 +396,74 @@ where
             }
         }
 
-        // 2. Shared Anatomical Orientation Cube (`A / P / L / R / S / I`)
+        // 2. Synchronized 3D MPR Crosshair Beacon (live-synced when clicking/dragging left MPR slices!)
+        if let Some(cw) = self.crosshair_world {
+            let aspect = (bounds.width / bounds.height.max(1.0)).max(0.1);
+            let vp = self.camera.view_proj(aspect);
+            let proj = |p: Vec3| -> Option<Point> {
+                let clip = vp * p.extend(1.0);
+                if clip.w <= 1e-4 {
+                    return None;
+                }
+                let ndc = clip.truncate() / clip.w;
+                let sx = (ndc.x * 0.5 + 0.5) * bounds.width;
+                let sy = (0.5 - ndc.y * 0.5) * bounds.height;
+                Some(Point::new(sx, sy))
+            };
+            let center3 = Vec3::from_array(cw);
+            if let Some(cp) = proj(center3)
+                && cp.x >= 0.0
+                && cp.x <= bounds.width
+                && cp.y >= 0.0
+                && cp.y <= bounds.height
+            {
+                let arm = 0.085f32;
+                let axes = [
+                    (Vec3::X * arm, Color::from_rgba8(56, 189, 248, 0.90)),  // L-R
+                    (Vec3::Y * arm, Color::from_rgba8(16, 225, 152, 0.95)),  // S-I
+                    (Vec3::Z * arm, Color::from_rgba8(244, 114, 182, 0.90)), // A-P
+                ];
+                for (delta, col) in axes {
+                    if let (Some(a), Some(b)) = (proj(center3 - delta), proj(center3 + delta)) {
+                        let seg = Path::line(a, b);
+                        frame.stroke(&seg, Stroke::default().with_color(col).with_width(1.6));
+                    }
+                }
+                // Concentric glowing emerald targeting rings
+                frame.stroke(
+                    &Path::circle(cp, 12.0),
+                    Stroke::default()
+                        .with_color(Color::from_rgba8(16, 225, 152, 0.72))
+                        .with_width(1.3),
+                );
+                frame.fill(
+                    &Path::circle(cp, 3.4),
+                    Color::from_rgb8(167, 243, 208),
+                );
+                if let Some(hu) = self.crosshair_hu {
+                    let pill_tl = Point::new((cp.x + 15.0).min(bounds.width - 94.0), (cp.y - 11.0).max(8.0));
+                    let pill = Path::rounded_rectangle(pill_tl, Size::new(82.0, 20.0), 5.0.into());
+                    frame.fill(&pill, Color::from_rgba8(12, 16, 22, 0.86));
+                    frame.stroke(
+                        &pill,
+                        Stroke::default()
+                            .with_color(Color::from_rgba8(16, 225, 152, 0.65))
+                            .with_width(1.0),
+                    );
+                    frame.fill_text(Text {
+                        content: format!("{:.0} HU", hu),
+                        position: Point::new(pill_tl.x + 41.0, pill_tl.y + 10.0),
+                        color: Color::from_rgb8(167, 243, 208),
+                        size: iced::Pixels(10.5),
+                        align_x: iced::alignment::Horizontal::Center.into(),
+                        align_y: iced::alignment::Vertical::Center,
+                        ..Text::default()
+                    });
+                }
+            }
+        }
+
+        // 3. Shared Anatomical Orientation Cube (`A / P / L / R / S / I`)
         let cube = OrientationCube::new(self.camera)
             .with_labels(CubeLabels::ANATOMICAL)
             .with_bottom_offset(18.0);
@@ -411,6 +483,8 @@ pub struct VolumeViewportWidget {
     pub nodules: Arc<Vec<DetectedNodule>>,
     pub selected_nodule: Option<usize>,
     pub show_callouts: bool,
+    pub crosshair_world: Option<[f32; 3]>,
+    pub crosshair_hu: Option<f32>,
     pub volume_key: u64,
     pub params: VolumeRenderParams,
     pub signature: u64,
@@ -442,6 +516,8 @@ pub fn volume_3d_view<'a, M: 'static>(
         nodules: cfg.nodules,
         selected_nodule: cfg.selected_nodule,
         show_callouts: cfg.show_callouts,
+        crosshair_world: cfg.crosshair_world,
+        crosshair_hu: cfg.crosshair_hu,
         explode_factor,
         on_event,
     })
