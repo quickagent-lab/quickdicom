@@ -12,6 +12,15 @@ description = "Pure-Rust DICOM viewer, WGPU 3D volume renderer, Surface Nets STL
 default = []
 gui = ["dep:iced", "dep:iced_runtime", "dep:qa-med-iced", "dep:rfd"]
 
+[[bin]]
+name = "quickdicom"
+path = "src/main.rs"
+
+[[bin]]
+name = "QuickDICOM"
+path = "src/desktop_main.rs"
+required-features = ["gui"]
+
 [dependencies]
 anyhow = "1.0"
 base64 = "0.22"

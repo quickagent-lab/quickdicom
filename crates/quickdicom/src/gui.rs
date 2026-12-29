@@ -1557,6 +1557,13 @@ impl ViewerApp {
     }
 }
 
+#[cfg(target_os = "windows")]
+const PLATFORM_UI_FONT: iced::Font = iced::Font::with_name("Microsoft YaHei UI");
+#[cfg(target_os = "macos")]
+const PLATFORM_UI_FONT: iced::Font = iced::Font::with_name("PingFang SC");
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const PLATFORM_UI_FONT: iced::Font = iced::Font::DEFAULT;
+
 pub fn run_viewer(input: Option<&str>) -> Result<()> {
     let input_owned = input.map(str::to_owned);
     iced::application(
@@ -1569,6 +1576,7 @@ pub fn run_viewer(input: Option<&str>) -> Result<()> {
         ViewerApp::view,
     )
     .title("QuickDICOM — Clinical 3D Studio (WGPU 4× MSAA + Mini QuickAgent)")
+    .default_font(PLATFORM_UI_FONT)
     .theme(Theme::Dark)
     .run()
     .map_err(|e| anyhow!("iced viewer failed: {e}"))

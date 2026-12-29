@@ -1,15 +1,10 @@
 //! QuickDICOM — Pure-Rust DICOM medical imaging CLI, WGPU 3D volume renderer,
 //! Surface Nets STL/GLB exporter bridged to Quick3D, standalone Iced GUI viewer, and AI MCP server.
 
-#[allow(dead_code)]
-mod domain_agent;
 mod mcp;
+
 #[cfg(feature = "gui")]
-mod gui;
-#[cfg(feature = "gui")]
-mod gui_ai;
-#[cfg(feature = "gui")]
-mod gui_panels;
+use quickdicom::gui;
 
 use std::path::{Path, PathBuf};
 
