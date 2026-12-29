@@ -2,7 +2,7 @@
 //! QuickAgent Lab's Obsidian Graphite + Surgical Emerald theme.
 
 use iced::widget::{
-    button, checkbox, column, container, row, scrollable, space, text, text_input,
+    button, checkbox, column, container, opaque, row, scrollable, space, text, text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use qa_mini_agent::{ChatAttachment, ChatMessage, ChatRole, MiniModelConfig, ModelPresetKind};
@@ -462,7 +462,12 @@ pub fn view_model_settings_modal<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> 
         }
     }
 
-    let status_el: Element<'a, Msg> = if st.testing_conn {
+    let status_el: Element<'a, Msg> = if st.fetching_models {
+        text("正在从接口获取可用模型列表…")
+            .size(11.5)
+            .color(EMERALD_SOFT)
+            .into()
+    } else if st.testing_conn {
         text("正在测试模型连接…")
             .size(11.5)
             .color(EMERALD_SOFT)
@@ -570,7 +575,7 @@ pub fn view_model_settings_modal<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> 
                     icon_pill_btn(
                         if st.fetching_models { "获取中…" } else { "获取模型" },
                         Msg::ModelFetchList,
-                        !st.fetched_models.is_empty(),
+                        !st.fetched_models.is_empty() || d.model.trim().is_empty(),
                     ),
                 ]
                 .align_y(Alignment::Center),
@@ -622,16 +627,18 @@ pub fn view_model_settings_modal<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> 
         ..Default::default()
     });
 
-    container(card)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.66))),
-            ..Default::default()
-        })
-        .into()
+    opaque(
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.66))),
+                ..Default::default()
+            }),
+    )
+    .into()
 }
 
 fn modal_input_style(_theme: &iced::Theme, status: text_input::Status) -> text_input::Style {

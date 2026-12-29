@@ -122,7 +122,7 @@ pub enum Msg {
     ModelFetchFinished(Result<Vec<String>, String>),
     ModelPickFetched(String),
     ModelTestConnection,
-    ModelTestFinished(Result<String, String>),
+    ModelTestFinished(Result<String, String>, Vec<String>),
     ModelSaveConfig,
 }
 
@@ -1005,12 +1005,16 @@ impl ViewerApp {
                 if self.show_model_settings {
                     self.draft_config = self.ai_config.clone();
                     self.conn_status = None;
+                    self.fetching_models = false;
+                    self.testing_conn = false;
                     self.fetched_models.clear();
                 }
             }
             Msg::ModelSelectPreset(preset) => {
                 self.draft_config = MiniModelConfig::for_preset(preset);
                 self.conn_status = None;
+                self.fetching_models = false;
+                self.testing_conn = false;
                 self.fetched_models.clear();
             }
             Msg::ModelImportQuickAgent => {
@@ -1091,20 +1095,39 @@ impl ViewerApp {
                 }
                 self.testing_conn = true;
                 self.conn_status = None;
-                let cfg = self.draft_config.clone();
+                let mut cfg = self.draft_config.clone();
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            test_model_connection(&cfg).map_err(|e| e.to_string())
+                            let mut discovered = Vec::new();
+                            // If the user left Model Name blank, auto-discover via /v1/models first!
+                            if cfg.model.trim().is_empty() && !cfg.normalized_base_url().is_empty() {
+                                match fetch_available_models(&cfg) {
+                                    Ok(models) if !models.is_empty() => {
+                                        cfg.model = models[0].clone();
+                                        discovered = models;
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => return (Err(e.to_string()), Vec::new()),
+                                }
+                            }
+                            let res = test_model_connection(&cfg).map_err(|e| e.to_string());
+                            (res, discovered)
                         })
                         .await
-                        .unwrap_or_else(|e| Err(e.to_string()))
+                        .unwrap_or_else(|e| (Err(e.to_string()), Vec::new()))
                     },
-                    Msg::ModelTestFinished,
+                    |(res, discovered)| Msg::ModelTestFinished(res, discovered),
                 );
             }
-            Msg::ModelTestFinished(res) => {
+            Msg::ModelTestFinished(res, discovered) => {
                 self.testing_conn = false;
+                if !discovered.is_empty() {
+                    if self.draft_config.model.trim().is_empty() {
+                        self.draft_config.model = discovered[0].clone();
+                    }
+                    self.fetched_models = discovered;
+                }
                 self.conn_status = Some(match res {
                     Ok(ok) => (true, ok),
                     Err(e) => (false, e),

@@ -167,11 +167,20 @@ impl MiniModelConfig {
         }
     }
 
+    /// Normalize user-entered Base URL (trims whitespace, quotes, invisible chars,
+    /// full-width Chinese punctuation, and adds `http://` if scheme is omitted).
+    pub fn normalized_base_url(&self) -> String {
+        sanitize_base_url(&self.base_url)
+    }
+
     /// Normalize the chat completions endpoint URL (`.../chat/completions`).
     pub fn completions_url(&self) -> String {
-        let base = self.base_url.trim().trim_end_matches('/');
+        let base = self.normalized_base_url();
         if base.ends_with("/chat/completions") {
-            base.to_string()
+            base
+        } else if extract_origin(&base).as_deref() == Some(base.as_str()) {
+            // Bare `http://host:port` without `/v1` -> OpenAI standard `/v1/chat/completions`
+            format!("{base}/v1/chat/completions")
         } else {
             format!("{base}/chat/completions")
         }
@@ -179,19 +188,80 @@ impl MiniModelConfig {
 
     /// Normalize the OpenAI-compatible models list endpoint URL (`.../models`).
     pub fn models_url(&self) -> String {
-        let base = self.base_url.trim().trim_end_matches('/');
+        let base = self.normalized_base_url();
         if let Some(prefix) = base.strip_suffix("/chat/completions") {
             format!("{prefix}/models")
         } else if base.ends_with("/models") {
-            base.to_string()
+            base
         } else {
             format!("{base}/models")
         }
     }
 
-    pub fn is_configured(&self) -> bool {
-        !self.base_url.trim().is_empty() && !self.model.trim().is_empty()
+    /// Candidate endpoints to probe when fetching available models (OpenAI `/v1/models`
+    /// plus `/v1/models` & Ollama `/api/tags` fallbacks if the user omitted `/v1`).
+    pub fn models_candidate_urls(&self) -> Vec<String> {
+        let base = self.normalized_base_url();
+        if base.is_empty() {
+            return Vec::new();
+        }
+        let mut urls = vec![self.models_url()];
+        if !base.ends_with("/v1")
+            && !base.ends_with("/models")
+            && !base.ends_with("/chat/completions")
+        {
+            let v1_models = format!("{base}/v1/models");
+            if !urls.contains(&v1_models) {
+                urls.push(v1_models);
+            }
+        }
+        if let Some(origin) = extract_origin(&base) {
+            let ollama_tags = format!("{origin}/api/tags");
+            if !urls.contains(&ollama_tags) {
+                urls.push(ollama_tags);
+            }
+        }
+        urls
     }
+
+    pub fn is_configured(&self) -> bool {
+        !self.normalized_base_url().is_empty() && !self.model.trim().is_empty()
+    }
+}
+
+pub fn sanitize_base_url(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{FEFF}'))
+        .map(|c| match c {
+            '：' => ':',
+            '／' => '/',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+        .trim()
+        .trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+fn extract_origin(url: &str) -> Option<String> {
+    let scheme_end = url.find("://")?;
+    let after_scheme = &url[scheme_end + 3..];
+    let host_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+    if host_end == 0 {
+        return None;
+    }
+    Some(url[..scheme_end + 3 + host_end].to_string())
 }
 
 /// Cross-platform per-app config directory (Linux XDG / Windows %APPDATA% / macOS Application Support).
@@ -520,5 +590,22 @@ mod tests {
         );
         assert!(dir.to_string_lossy().contains("quickdicom"));
         assert!(dir.to_string_lossy().contains("Roaming"));
+    }
+
+    #[test]
+    fn sanitizes_base_url_and_builds_models_candidates() {
+        let mut cfg = MiniModelConfig::default();
+        cfg.base_url = "  192.168.1.10：8000／  ".into();
+        assert_eq!(cfg.normalized_base_url(), "http://192.168.1.10:8000");
+        assert_eq!(
+            cfg.models_candidate_urls(),
+            vec![
+                "http://192.168.1.10:8000/models",
+                "http://192.168.1.10:8000/v1/models",
+                "http://192.168.1.10:8000/api/tags",
+            ]
+        );
+        cfg.base_url = "http://192.168.1.10:8000/v1/".into();
+        assert_eq!(cfg.models_url(), "http://192.168.1.10:8000/v1/models");
     }
 }
