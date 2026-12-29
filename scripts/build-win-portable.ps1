@@ -35,7 +35,11 @@ if (-not $env:CARGO_TARGET_DIR) {
     New-Item -ItemType Directory -Force -Path $LocalTarget | Out-Null
     $env:CARGO_TARGET_DIR = $LocalTarget
 }
-$env:CARGO_NET_GIT_FETCH_WITH_CLI = "true"
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    $env:CARGO_NET_GIT_FETCH_WITH_CLI = "true"
+} else {
+    $env:CARGO_NET_GIT_FETCH_WITH_CLI = "false"
+}
 Write-Host "Cargo Target Dir (local SSD): $($env:CARGO_TARGET_DIR)" -ForegroundColor Cyan
 
 if ($DeepSeekUrl) {
