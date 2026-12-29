@@ -80,20 +80,20 @@ pub struct AgentTurnOutcome {
 const MAX_TOOL_ROUNDS: usize = 10;
 
 /// Execute one complete user turn (without attachments) against any OpenAI-compatible endpoint.
-pub fn run_agent_turn(
+pub async fn run_agent_turn(
     cfg: &MiniModelConfig,
-    domain: &dyn MiniAgentDomain,
+    domain: Arc<dyn MiniAgentDomain>,
     history: &[ChatMessage],
     user_input: &str,
     cancel: Arc<AtomicBool>,
 ) -> Result<AgentTurnOutcome> {
-    run_agent_turn_with_attachments(cfg, domain, history, user_input, &[], cancel)
+    run_agent_turn_with_attachments(cfg, domain, history, user_input, &[], cancel).await
 }
 
 /// Execute one complete user turn with optional image, document, or imaging-folder attachments.
-pub fn run_agent_turn_with_attachments(
+pub async fn run_agent_turn_with_attachments(
     cfg: &MiniModelConfig,
-    domain: &dyn MiniAgentDomain,
+    domain: Arc<dyn MiniAgentDomain>,
     history: &[ChatMessage],
     user_input: &str,
     attachments: &[ChatAttachment],
@@ -226,15 +226,16 @@ pub fn run_agent_turn_with_attachments(
             body["tool_choice"] = json!("auto");
         }
 
-        let resp = send_with_proxy_fallback(cfg, 120, 10, |client| {
+        let resp = send_with_proxy_fallback(cfg, 120, |client| {
             let mut req = client.post(&endpoint).json(&body);
             if !cfg.api_key.trim().is_empty() {
                 req = req.bearer_auth(cfg.api_key.trim());
             }
             req
-        })?;
+        })
+        .await?;
         let status = resp.status();
-        let raw_text = resp.text().unwrap_or_default();
+        let raw_text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             let snippet: String = raw_text.chars().take(360).collect();
             bail!("模型接口返回 HTTP {status}：{snippet}");
@@ -300,7 +301,12 @@ pub fn run_agent_turn_with_attachments(
             let args_val: Value = serde_json::from_str(args_raw).unwrap_or_else(|_| json!({}));
             let args_preview: String = args_raw.chars().take(110).collect();
 
-            match domain.execute_tool(fn_name, args_val) {
+            let dom = Arc::clone(&domain);
+            let fn_name_owned = fn_name.to_string();
+            let tool_res = tokio::task::spawn_blocking(move || dom.execute_tool(&fn_name_owned, args_val))
+                .await
+                .unwrap_or_else(|e| Err(anyhow!("tool worker panic: {e}")));
+            match tool_res {
                 Ok(out) => {
                     if out.mutated_state {
                         mutated_any = true;
@@ -377,12 +383,9 @@ pub fn run_agent_turn_with_attachments(
 fn build_http_client(
     use_proxy: bool,
     timeout_secs: u64,
-    connect_secs: u64,
-) -> Result<reqwest::blocking::Client> {
-    let mut builder = reqwest::blocking::Client::builder()
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
-        .connect_timeout(Duration::from_secs(connect_secs))
-        .http1_only()
         .user_agent("Mozilla/5.0 (compatible; QuickDICOM/0.6)");
     if !use_proxy {
         builder = builder.no_proxy();
@@ -390,33 +393,57 @@ fn build_http_client(
     builder.build().context("failed to build HTTP client")
 }
 
-/// Send an HTTP request with automatic Direct <-> OS System Proxy fallback.
-/// - For intranet/LAN URLs: tries direct (`.no_proxy()`) first, then retries via OS system proxy
-///   (helps when corporate gateways/VMs route LAN traffic through a local WinINET/PAC proxy).
-/// - For public URLs: tries OS system proxy first, then retries direct.
-fn send_with_proxy_fallback<F>(
+/// Send an async HTTP request directly on Tokio (matching QuickAgent's `reqwest::Client`),
+/// with automatic Direct <-> OS System Proxy fallback and zero `reqwest::blocking` overhead.
+async fn send_with_proxy_fallback<F>(
     cfg: &MiniModelConfig,
     timeout_secs: u64,
-    connect_secs: u64,
     build_req: F,
-) -> Result<reqwest::blocking::Response>
+) -> Result<reqwest::Response>
 where
-    F: Fn(&reqwest::blocking::Client) -> reqwest::blocking::RequestBuilder,
+    F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
 {
     let intranet = cfg.intranet_only || is_private_or_intranet_url(&cfg.normalized_base_url());
     let first_proxy = !intranet;
-    let first_client = build_http_client(first_proxy, timeout_secs, connect_secs.min(5))?;
-    match build_req(&first_client).send() {
-        Ok(resp) => Ok(resp),
-        Err(first_err) => {
-            let second_client = build_http_client(!first_proxy, timeout_secs, connect_secs.min(5))?;
-            match build_req(&second_client).send() {
-                Ok(resp) => Ok(resp),
-                Err(second_err) => Err(friendly_network_error_pair(
+    let per_try = Duration::from_secs(timeout_secs);
+
+    let first_client = build_http_client(first_proxy, timeout_secs)?;
+    let first_res = tokio::time::timeout(per_try, build_req(&first_client).send()).await;
+    match first_res {
+        Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(first_err)) => {
+            let second_client = build_http_client(!first_proxy, timeout_secs)?;
+            match tokio::time::timeout(per_try, build_req(&second_client).send()).await {
+                Ok(Ok(resp)) => Ok(resp),
+                Ok(Err(second_err)) => Err(friendly_network_error_pair(
                     cfg,
                     first_proxy,
-                    &first_err,
-                    &second_err,
+                    &format_error_chain(&first_err),
+                    &format_error_chain(&second_err),
+                )),
+                Err(_) => Err(friendly_network_error_pair(
+                    cfg,
+                    first_proxy,
+                    &format_error_chain(&first_err),
+                    &format!("timeout ({timeout_secs}s)"),
+                )),
+            }
+        }
+        Err(_) => {
+            let second_client = build_http_client(!first_proxy, timeout_secs)?;
+            match tokio::time::timeout(per_try, build_req(&second_client).send()).await {
+                Ok(Ok(resp)) => Ok(resp),
+                Ok(Err(second_err)) => Err(friendly_network_error_pair(
+                    cfg,
+                    first_proxy,
+                    &format!("timeout ({timeout_secs}s)"),
+                    &format_error_chain(&second_err),
+                )),
+                Err(_) => Err(friendly_network_error_pair(
+                    cfg,
+                    first_proxy,
+                    &format!("timeout ({timeout_secs}s)"),
+                    &format!("timeout ({timeout_secs}s)"),
                 )),
             }
         }
@@ -424,7 +451,7 @@ where
 }
 
 /// Query an OpenAI-compatible `/v1/models` (or Ollama `/api/tags`) endpoint and return sorted model IDs.
-pub fn fetch_available_models(cfg: &MiniModelConfig) -> Result<Vec<String>> {
+pub async fn fetch_available_models(cfg: &MiniModelConfig) -> Result<Vec<String>> {
     let candidates = cfg.models_candidate_urls();
     if candidates.is_empty() {
         bail!("请先填写 API Base URL（例如 http://内网地址:端口/v1）");
@@ -432,22 +459,23 @@ pub fn fetch_available_models(cfg: &MiniModelConfig) -> Result<Vec<String>> {
 
     let mut last_err: Option<anyhow::Error> = None;
     for endpoint in &candidates {
-        let resp = match send_with_proxy_fallback(cfg, 12, 5, |client| {
+        let resp = match send_with_proxy_fallback(cfg, 12, |client| {
             let mut req = client.get(endpoint);
             if !cfg.api_key.trim().is_empty() {
                 req = req.bearer_auth(cfg.api_key.trim());
             }
             req
-        }) {
+        })
+        .await
+        {
             Ok(r) => r,
             Err(e) => {
                 last_err = Some(anyhow!("请求 {endpoint} 失败：{e}"));
-                // Network-level failure won't succeed on another path on the same host
                 break;
             }
         };
         let status = resp.status();
-        let raw = resp.text().unwrap_or_default();
+        let raw = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             let snippet: String = raw.chars().take(180).collect();
             last_err = Some(anyhow!("请求 {endpoint} 返回 HTTP {status}：{snippet}"));
@@ -529,7 +557,7 @@ fn parse_models_json(val: &Value) -> Vec<String> {
 }
 
 /// Quick connectivity probe used by the "测试连接" button in the Model Settings modal.
-pub fn test_model_connection(cfg: &MiniModelConfig) -> Result<String> {
+pub async fn test_model_connection(cfg: &MiniModelConfig) -> Result<String> {
     if cfg.normalized_base_url().is_empty() {
         bail!("请先填写 API Base URL（例如 http://内网地址:端口/v1）");
     }
@@ -544,15 +572,16 @@ pub fn test_model_connection(cfg: &MiniModelConfig) -> Result<String> {
         "max_tokens": 32,
         "temperature": 0.0,
     });
-    let resp = send_with_proxy_fallback(cfg, 20, 6, |client| {
+    let resp = send_with_proxy_fallback(cfg, 20, |client| {
         let mut req = client.post(&endpoint).json(&body);
         if !cfg.api_key.trim().is_empty() {
             req = req.bearer_auth(cfg.api_key.trim());
         }
         req
-    })?;
+    })
+    .await?;
     let status = resp.status();
-    let raw = resp.text().unwrap_or_default();
+    let raw = resp.text().await.unwrap_or_default();
     if !status.is_success() {
         let snippet: String = raw.chars().take(220).collect();
         if status.as_u16() == 404 {
@@ -580,17 +609,15 @@ fn format_error_chain(err: &dyn std::error::Error) -> String {
 fn friendly_network_error_pair(
     cfg: &MiniModelConfig,
     first_was_proxy: bool,
-    first_err: &reqwest::Error,
-    second_err: &reqwest::Error,
+    first_chain: &str,
+    second_chain: &str,
 ) -> anyhow::Error {
     let intranet = cfg.intranet_only || is_private_or_intranet_url(&cfg.normalized_base_url());
-    let (direct_err, proxy_err) = if first_was_proxy {
-        (second_err, first_err)
+    let (direct_chain, proxy_chain) = if first_was_proxy {
+        (second_chain, first_chain)
     } else {
-        (first_err, second_err)
+        (first_chain, second_chain)
     };
-    let direct_chain = format_error_chain(direct_err);
-    let proxy_chain = format_error_chain(proxy_err);
     if intranet {
         anyhow!(
             "无法连接内网模型 ({})：请检查本机防火墙/安全软件(如天擎)是否拦截了 QuickDICOM.exe 联网。\n直连：{direct_chain}\n系统代理：{proxy_chain}",

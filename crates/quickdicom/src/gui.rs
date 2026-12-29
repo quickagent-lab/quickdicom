@@ -1049,13 +1049,7 @@ impl ViewerApp {
                 self.conn_status = None;
                 let cfg = self.draft_config.clone();
                 return Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            fetch_available_models(&cfg).map_err(|e| e.to_string())
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(e.to_string()))
-                    },
+                    async move { fetch_available_models(&cfg).await.map_err(|e| e.to_string()) },
                     Msg::ModelFetchFinished,
                 );
             }
@@ -1098,24 +1092,20 @@ impl ViewerApp {
                 let mut cfg = self.draft_config.clone();
                 return Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || {
-                            let mut discovered = Vec::new();
-                            // If the user left Model Name blank, auto-discover via /v1/models first!
-                            if cfg.model.trim().is_empty() && !cfg.normalized_base_url().is_empty() {
-                                match fetch_available_models(&cfg) {
-                                    Ok(models) if !models.is_empty() => {
-                                        cfg.model = models[0].clone();
-                                        discovered = models;
-                                    }
-                                    Ok(_) => {}
-                                    Err(e) => return (Err(e.to_string()), Vec::new()),
+                        let mut discovered = Vec::new();
+                        // If the user left Model Name blank, auto-discover via /v1/models first!
+                        if cfg.model.trim().is_empty() && !cfg.normalized_base_url().is_empty() {
+                            match fetch_available_models(&cfg).await {
+                                Ok(models) if !models.is_empty() => {
+                                    cfg.model = models[0].clone();
+                                    discovered = models;
                                 }
+                                Ok(_) => {}
+                                Err(e) => return (Err(e.to_string()), Vec::new()),
                             }
-                            let res = test_model_connection(&cfg).map_err(|e| e.to_string());
-                            (res, discovered)
-                        })
-                        .await
-                        .unwrap_or_else(|e| (Err(e.to_string()), Vec::new()))
+                        }
+                        let res = test_model_connection(&cfg).await.map_err(|e| e.to_string());
+                        (res, discovered)
                     },
                     |(res, discovered)| Msg::ModelTestFinished(res, discovered),
                 );
@@ -1175,13 +1165,11 @@ impl ViewerApp {
         let ws = Arc::clone(&self.workspace);
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || {
-                    let domain = MedicalMiniDomain::new(ws);
-                    run_agent_turn_with_attachments(&cfg, &domain, &history, &prompt, &attachments, cancel)
-                        .map_err(|e| e.to_string())
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()))
+                let domain: Arc<dyn qa_mini_agent::MiniAgentDomain> =
+                    Arc::new(MedicalMiniDomain::new(ws));
+                run_agent_turn_with_attachments(&cfg, domain, &history, &prompt, &attachments, cancel)
+                    .await
+                    .map_err(|e| e.to_string())
             },
             Msg::AiTurnFinished,
         )
