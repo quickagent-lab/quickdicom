@@ -1,17 +1,15 @@
-﻿﻿<#
-.SYNOPSIS
-    Build a standalone portable Windows x64 package for QuickDICOM (zero-console GUI + CLI/MCP).
-
-.EXAMPLE
-    # Standard public build
-    .\scripts\build-win-portable.ps1
-
-.EXAMPLE
-    # Company intranet edition with built-in DeepSeek defaults (no secrets stored in repo)
-    .\scripts\build-win-portable.ps1 `
-      -DeepSeekUrl "http://10.x.x.x:8000/v1" `
-      -DeepSeekModel "deepseek-chat"
-#>
+﻿# .SYNOPSIS
+#     Build a standalone portable Windows x64 package for QuickDICOM (zero-console GUI + CLI/MCP).
+#
+# .EXAMPLE
+#     # Standard public build
+#     .\scripts\build-win-portable.ps1
+#
+# .EXAMPLE
+#     # Company intranet edition with built-in DeepSeek defaults (no secrets stored in repo)
+#     .\scripts\build-win-portable.ps1 `
+#       -DeepSeekUrl "http://10.x.x.x:8000/v1" `
+#       -DeepSeekModel "deepseek-chat"
 
 param(
     [string]$DeepSeekUrl = $env:QA_BUILTIN_DEEPSEEK_URL,
