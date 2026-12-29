@@ -1,7 +1,10 @@
-//! Standalone native Iced + WGPU 3D Thoracic DICOM Workbench (`quickdicom viewer`):
-//! - Flagship 3-column layout: Left (Nodule Findings + 6 Anatomical Layers), Center (WGPU 3D Stage:
-//!   Fresnel X-Ray / Realistic / Nebula + Exploded View + 3D Nodule Callouts + A/P/L/R/S/I Cube),
-//!   Right (1-Large-2-Small MPR + Nodule Closeup Card) + Collapsible Mini QuickAgent + Model Settings.
+//! QuickDICOM Clinical Studio — Standalone Native Iced + WGPU 4x MSAA Thoracic Workbench.
+//!
+//! Original QuickAgent Lab design (Obsidian Graphite `#0B0D10` + Surgical Emerald `#10B981`):
+//! - Left (`304px`): Vertical 3-slice Radiological MPR Film Strip (Axial / Coronal / Sagittal)
+//! - Center (`Fill`): Expansive 4x MSAA 3D Stage with centered Mode + 3D Palette capsule
+//!   (`临床珊瑚` / `翡翠显微` / `冰蓝经典`), bottom 6-layer interactive chips, Exploded View & Slice Plane
+//! - Right (`328px`): Unified 3-Tab Smart Inspector Drawer (`病灶检出` | `解剖分层` | `AI 助手`)
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,15 +17,15 @@ use iced::widget::{button, column, container, image, row, slider, space, stack, 
 use iced::{Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Task, Theme};
 use qa_3d_core::StandardView;
 use qa_med_core::anatomy::{
-    DetectedNodule, analyze_thorax_anatomy, render_nodule_zoom_rgba,
+    AnatomyLayer, DetectedNodule, analyze_thorax_anatomy, render_nodule_zoom_rgba,
 };
 use qa_med_core::anatomy_mesh::{AnatomyMeshSet, extract_anatomy_meshes};
 use qa_med_core::isosurface::{IsosurfaceOptions, IsosurfacePreset, export_volume_mesh};
-use qa_med_core::model::{LayoutMode, ViewMode, Volume3dPreset, WorkspaceSnapshot};
+use qa_med_core::model::{LayoutMode, ViewMode, WorkspaceSnapshot};
 use qa_med_core::volume3d::Volume3d;
 use qa_med_core::workspace::MedicalWorkspace;
 use qa_med_iced::{VolumeViewportEvent, VolumeViewportWidget, volume_3d_view};
-use qa_med_renderer::{VolumeRenderParams, VolumeVisualMode};
+use qa_med_renderer::{AnatomyColorPalette, VolumeRenderParams, VolumeVisualMode};
 use qa_mini_agent::{
     AgentTurnOutcome, ChatMessage, ChatRole, MiniModelConfig, ModelPresetKind,
     import_deepseek_from_quickagent, load_model_config, run_agent_turn, save_model_config,
@@ -31,10 +34,28 @@ use qa_mini_agent::{
 use serde_json::json;
 
 use crate::domain_agent::MedicalMiniDomain;
-use crate::gui_ai::{MiniAiUiState, icon_pill_btn, view_ai_sidebar, view_model_settings_modal};
-use crate::gui_panels::{view_left_anatomy_panel, view_nodule_closeup_card};
+use crate::gui_ai::{MiniAiUiState, icon_pill_btn, view_model_settings_modal};
+use crate::gui_panels::{
+    BG_CANVAS, BG_CARD, BG_CONTROL, BG_RAIL, EMERALD, EMERALD_SOFT, FG_MUTED, FG_PRIMARY,
+    view_right_inspector_drawer,
+};
 
 const APP_ID: &str = "quickdicom";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorTab {
+    Findings,
+    Layers,
+    Assistant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerQuickPreset {
+    FullThorax,
+    VesselsAndNodules,
+    AirwaysAndVessels,
+    SkeletonOnly,
+}
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -48,12 +69,17 @@ pub enum Msg {
     SetWindowPreset(&'static str),
     ResetActiveViewport,
     Undo,
-    // Anatomy Layers & Nodules
+    // Right Unified Inspector Drawer
+    SelectInspectorTab(InspectorTab),
+    ApplyLayerQuickPreset(LayerQuickPreset),
+    // Anatomy Layers, Palettes & Nodules
     SelectNodule(usize),
+    ExplainSelectedNodule,
     SetLayerOpacity(usize, f32),
     ToggleLayerVisible(usize),
     ShowAllLayers,
     SetVisualMode(VolumeVisualMode),
+    SetColorPalette(AnatomyColorPalette),
     SetExplodeFactor(f32),
     ToggleSlicePlanes,
     ToggleCallouts,
@@ -66,13 +92,11 @@ pub enum Msg {
     SelectViewport(usize),
     // WGPU 3D viewport
     Viewport3d(VolumeViewportEvent),
-    Set3dPreset(Volume3dPreset),
     Set3dClip(f32),
     ToggleOrtho,
     Reset3dView,
     ExportStl,
     // Embedded Mini QuickAgent
-    ToggleAiSidebar,
     AiInputChanged(String),
     AiSendInput,
     AiSendPrompt(String),
@@ -267,6 +291,7 @@ struct ViewerApp {
     snapshot: WorkspaceSnapshot,
     slice_handles: [Option<image::Handle>; 4],
     volume: Option<(u64, Arc<Volume3d>)>,
+    volume_dims_label: String,
     analyzed_vol_key: u64,
     anatomy_meshes: Option<Arc<AnatomyMeshSet>>,
     nodules: Arc<Vec<DetectedNodule>>,
@@ -274,11 +299,11 @@ struct ViewerApp {
     nodule_zoom_handle: Option<image::Handle>,
     show_callouts: bool,
     three_column_mode: bool,
+    inspector_tab: InspectorTab,
     params_3d: VolumeRenderParams,
     revision_3d: u64,
     status: String,
     // Embedded Mini QuickAgent
-    show_ai_sidebar: bool,
     ai_config: MiniModelConfig,
     draft_config: MiniModelConfig,
     show_model_settings: bool,
@@ -297,18 +322,23 @@ impl ViewerApp {
         let label = if let Some(path) = input {
             workspace.open_path(Path::new(path))?;
             let _ = workspace.apply_action(json!({ "action": "set_mpr", "quad_mpr_3d": true }));
+            let _ = workspace
+                .apply_action(json!({ "action": "set_window", "preset": "lung", "apply_all": true }));
             format!("已载入病例：{path}")
         } else {
             let dir = std::env::temp_dir().join("quickdicom_hd_thorax_viewer");
             workspace.load_hd_thorax_phantom(&dir)?;
             let _ = workspace.apply_action(json!({ "action": "set_mpr", "quad_mpr_3d": true }));
-            "96 层高精胸部 CT 演示体模（透视分层 + 肺血管树 + 5 个结节）".to_string()
+            let _ = workspace
+                .apply_action(json!({ "action": "set_window", "preset": "lung", "apply_all": true }));
+            "96 层高精胸部 CT 演示体模（4× MSAA 临床珊瑚色板）".to_string()
         };
         let ai_config = load_model_config(APP_ID);
         let mut app = Self {
             snapshot: workspace.snapshot(),
             slice_handles: [None, None, None, None],
             volume: None,
+            volume_dims_label: String::new(),
             analyzed_vol_key: 0,
             anatomy_meshes: None,
             nodules: Arc::new(Vec::new()),
@@ -316,11 +346,11 @@ impl ViewerApp {
             nodule_zoom_handle: None,
             show_callouts: true,
             three_column_mode: true,
+            inspector_tab: InspectorTab::Findings,
             params_3d: VolumeRenderParams::default(),
             revision_3d: 1,
             status: label,
             workspace,
-            show_ai_sidebar: false,
             draft_config: ai_config.clone(),
             ai_config,
             show_model_settings: false,
@@ -342,6 +372,7 @@ impl ViewerApp {
     fn refresh_anatomy_if_needed(&mut self) {
         let Some((key, ref vol)) = self.volume else {
             self.anatomy_meshes = None;
+            self.volume_dims_label.clear();
             self.nodules = Arc::new(Vec::new());
             self.selected_nodule = None;
             self.nodule_zoom_handle = None;
@@ -350,6 +381,10 @@ impl ViewerApp {
         if self.analyzed_vol_key == key && self.anatomy_meshes.is_some() {
             return;
         }
+        self.volume_dims_label = format!(
+            "{}×{}×{} · {:.2} mm 层厚",
+            vol.nx, vol.ny, vol.nz, vol.spacing[2]
+        );
         let analysis = analyze_thorax_anatomy(vol);
         let meshes = extract_anatomy_meshes(vol, &analysis);
         self.analyzed_vol_key = key;
@@ -390,7 +425,7 @@ impl ViewerApp {
         self.params_3d.slice_norm = n.center_norm;
         self.params_3d.focus_world = Some(n.world_pos);
         self.status = format!(
-            "已定位 {} · {}（等效直径 {:.1} mm · 体积 {:.1} mm³ · 平均 {:.0} HU）",
+            "已定位 {} · {}（等效直径 {:.1} mm · 体积 {:.1} mm³ · 均值 {:.0} HU）",
             n.id, n.lobe, n.diameter_mm, n.volume_mm3, n.mean_hu
         );
         self.refresh_nodule_zoom();
@@ -437,6 +472,9 @@ impl ViewerApp {
                         let _ = self
                             .workspace
                             .apply_action(json!({ "action": "set_mpr", "quad_mpr_3d": true }));
+                        let _ = self.workspace.apply_action(
+                            json!({ "action": "set_window", "preset": "lung", "apply_all": true }),
+                        );
                         self.analyzed_vol_key = 0;
                         self.sync_from_workspace();
                         if !self.nodules.is_empty() {
@@ -469,6 +507,9 @@ impl ViewerApp {
                         let _ = self
                             .workspace
                             .apply_action(json!({ "action": "set_mpr", "quad_mpr_3d": true }));
+                        let _ = self.workspace.apply_action(
+                            json!({ "action": "set_window", "preset": "lung", "apply_all": true }),
+                        );
                         self.analyzed_vol_key = 0;
                         self.status = format!("已载入病例：{}", p.display());
                         self.sync_from_workspace();
@@ -516,7 +557,11 @@ impl ViewerApp {
                     .workspace
                     .apply_action(json!({ "action": "set_transform", "reset": true }))
                 {
-                    self.params_3d = VolumeRenderParams::default();
+                    let pal = self.params_3d.palette;
+                    self.params_3d = VolumeRenderParams {
+                        palette: pal,
+                        ..VolumeRenderParams::default()
+                    };
                     self.status = "已重置当前视图与默认灰度".into();
                     self.sync_from_workspace();
                 }
@@ -526,9 +571,47 @@ impl ViewerApp {
                     self.sync_from_workspace();
                 }
             }
-            // ── Anatomy Layers & Nodules ───────────────────────────────────
+            // ── Right Drawer & Layer Presets ───────────────────────────────
+            Msg::SelectInspectorTab(tab) => {
+                self.inspector_tab = tab;
+            }
+            Msg::ApplyLayerQuickPreset(preset) => {
+                match preset {
+                    LayerQuickPreset::FullThorax => {
+                        self.params_3d.layers.show_all();
+                        self.params_3d.explode_factor = 0.0;
+                    }
+                    LayerQuickPreset::VesselsAndNodules => {
+                        self.params_3d.layers.visible = [true, true, false, false, false, true];
+                        self.params_3d.layers.opacity = [0.22, 0.96, 0.0, 0.0, 0.0, 1.0];
+                    }
+                    LayerQuickPreset::AirwaysAndVessels => {
+                        self.params_3d.layers.visible = [false, true, true, false, false, true];
+                        self.params_3d.layers.opacity = [0.0, 0.94, 0.96, 0.0, 0.0, 1.0];
+                    }
+                    LayerQuickPreset::SkeletonOnly => {
+                        self.params_3d.layers.visible = [false, false, false, false, true, false];
+                        self.params_3d.layers.opacity = [0.0, 0.0, 0.0, 0.0, 0.92, 0.0];
+                    }
+                }
+                self.revision_3d = self.revision_3d.wrapping_add(1);
+            }
+            // ── Anatomy Layers, Palettes & Nodules ─────────────────────────
             Msg::SelectNodule(idx) => {
                 self.focus_nodule(idx);
+            }
+            Msg::ExplainSelectedNodule => {
+                if self.ai_running {
+                    return Task::none();
+                }
+                if let Some(n) = self.selected_nodule.and_then(|i| self.nodules.get(i)).cloned() {
+                    self.inspector_tab = InspectorTab::Assistant;
+                    let prompt = format!(
+                        "请针对当前选中的肺结节 {}（位置：{}，等效直径：{:.1} mm，三维体积：{:.1} mm³，平均 HU {:.0}，峰值 HU {:.0}）给出结构化影像特征解读与常规随访参考建议（仅作辅助参考，不替代医生诊断）。",
+                        n.id, n.lobe, n.diameter_mm, n.volume_mm3, n.mean_hu, n.max_hu
+                    );
+                    return self.launch_ai_turn(prompt);
+                }
             }
             Msg::SetLayerOpacity(idx, val) => {
                 if idx < 6 {
@@ -555,6 +638,11 @@ impl ViewerApp {
                 self.status = format!("3D 视觉模式已切换为「{}」", mode.label_cn());
                 self.revision_3d = self.revision_3d.wrapping_add(1);
             }
+            Msg::SetColorPalette(palette) => {
+                self.params_3d.palette = palette;
+                self.status = format!("3D 解剖色板已切换为「{}」", palette.label_cn());
+                self.revision_3d = self.revision_3d.wrapping_add(1);
+            }
             Msg::SetExplodeFactor(v) => {
                 self.params_3d.explode_factor = v;
                 self.revision_3d = self.revision_3d.wrapping_add(1);
@@ -570,12 +658,14 @@ impl ViewerApp {
                 if self.ai_running {
                     return Task::none();
                 }
-                self.show_ai_sidebar = true;
+                self.inspector_tab = InspectorTab::Assistant;
                 let mut summary = String::from(
                     "请基于当前胸部 CT 检出结果生成一份简洁、规范的中文《胸部 CT 辅助阅片所见记录》（仅作辅助参考，不替代医生临床诊断）：\n",
                 );
                 if self.nodules.is_empty() {
-                    summary.push_str("当前未检出明显孤立肺结节，请先调用 dicom_state 查看序列信息并总结。");
+                    summary.push_str(
+                        "当前未检出明显孤立肺结节，请先调用 dicom_state 查看序列信息并总结。",
+                    );
                 } else {
                     for n in self.nodules.iter() {
                         summary.push_str(&format!(
@@ -583,7 +673,9 @@ impl ViewerApp {
                             n.id, n.lobe, n.diameter_mm, n.volume_mm3, n.mean_hu, n.max_hu
                         ));
                     }
-                    summary.push_str("请按结节大小排序列出影像所见、密度特征（实性/钙化倾向）与常规随访建议。");
+                    summary.push_str(
+                        "请按结节大小排序列出影像所见、密度特征（实性/钙化倾向）与常规随访建议。",
+                    );
                 }
                 return self.launch_ai_turn(summary);
             }
@@ -650,15 +742,11 @@ impl ViewerApp {
                         self.status = format!("已吸附标准解剖视角：{view:?}");
                     }
                     VolumeViewportEvent::SelectNodule(idx) => {
+                        self.inspector_tab = InspectorTab::Findings;
                         self.focus_nodule(idx);
                         return Task::none();
                     }
                 }
-                self.revision_3d = self.revision_3d.wrapping_add(1);
-            }
-            Msg::Set3dPreset(p) => {
-                self.params_3d.preset = p;
-                self.params_3d.visual_mode = VolumeVisualMode::Realistic;
                 self.revision_3d = self.revision_3d.wrapping_add(1);
             }
             Msg::Set3dClip(c) => {
@@ -672,7 +760,7 @@ impl ViewerApp {
             Msg::Reset3dView => {
                 self.params_3d = VolumeRenderParams {
                     visual_mode: self.params_3d.visual_mode,
-                    preset: self.params_3d.preset,
+                    palette: self.params_3d.palette,
                     layers: self.params_3d.layers,
                     ..VolumeRenderParams::default()
                 };
@@ -707,7 +795,6 @@ impl ViewerApp {
                 }
             }
             // ── Embedded Mini QuickAgent ───────────────────────────────────
-            Msg::ToggleAiSidebar => self.show_ai_sidebar = !self.show_ai_sidebar,
             Msg::AiInputChanged(s) => self.ai_input = s,
             Msg::AiSendInput => {
                 let prompt = self.ai_input.trim().to_string();
@@ -721,7 +808,7 @@ impl ViewerApp {
                 if self.ai_running {
                     return Task::none();
                 }
-                self.show_ai_sidebar = true;
+                self.inspector_tab = InspectorTab::Assistant;
                 return self.launch_ai_turn(prompt);
             }
             Msg::AiStop => {
@@ -770,8 +857,10 @@ impl ViewerApp {
             Msg::ModelImportQuickAgent => {
                 if let Some(imported) = import_deepseek_from_quickagent() {
                     self.draft_config = imported;
-                    self.conn_status =
-                        Some((true, "已从本机 QuickAgent providers.yml 导入 DeepSeek 配置".into()));
+                    self.conn_status = Some((
+                        true,
+                        "已从本机 QuickAgent providers.yml 导入 DeepSeek 配置".into(),
+                    ));
                 } else {
                     self.conn_status = Some((
                         false,
@@ -869,7 +958,7 @@ impl ViewerApp {
                 .filter_method(image::FilterMethod::Linear)
                 .into()
         } else {
-            container(text("空视口").size(11).color(Color::from_rgb8(100, 116, 139)))
+            container(text("空视口").size(11).color(FG_MUTED))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Alignment::Center)
@@ -887,24 +976,20 @@ impl ViewerApp {
 
         let hud = container(
             row![
-                container(
-                    text(title)
-                        .size(10)
-                        .color(Color::from_rgb8(203, 213, 225)),
-                )
-                .padding([2, 6])
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgba8(15, 23, 42, 0.78))),
-                    border: Border {
-                        radius: 4.0.into(),
+                container(text(title).size(10.2).color(FG_PRIMARY))
+                    .padding([2, 6])
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba8(14, 16, 20, 0.80))),
+                        border: Border {
+                            radius: 4.0.into(),
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
-                }),
+                    }),
                 space::horizontal(),
                 text(format!("{}/{}", vp.slice_index + 1, vp.slice_count.max(1)))
-                    .size(10)
-                    .color(Color::from_rgb8(167, 243, 208)),
+                    .size(10.2)
+                    .color(EMERALD_SOFT),
             ]
             .width(Length::Fill),
         )
@@ -918,23 +1003,82 @@ impl ViewerApp {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style {
-            background: Some(Background::Color(Color::from_rgb8(5, 8, 13))),
+            background: Some(Background::Color(Color::from_rgb8(6, 7, 9))),
             border: Border {
                 color: if is_active {
-                    Color::from_rgb8(29, 158, 117)
+                    EMERALD
                 } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.08)
                 },
                 width: 1.0,
-                radius: 7.0.into(),
+                radius: 8.0.into(),
             },
             ..Default::default()
         })
         .into()
     }
 
+    /// LEFT COLUMN (`304px`): Equal-width Vertical 3-Slice Radiological MPR Film Strip.
+    fn view_left_mpr_strip(&self) -> Element<'_, Msg> {
+        let vp0 = &self.snapshot.viewports[0];
+        let header = row![
+            text("MPR 切片栈").size(12.2).color(FG_PRIMARY),
+            space::horizontal(),
+            icon_pill_btn("肺窗", Msg::SetWindowPreset("lung"), vp0.window_preset == "lung"),
+            icon_pill_btn(
+                "纵隔",
+                Msg::SetWindowPreset("mediastinum"),
+                vp0.window_preset == "mediastinum"
+            ),
+            icon_pill_btn("骨窗", Msg::SetWindowPreset("bone"), vp0.window_preset == "bone"),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
+        let footer = row![
+            text(format!("W {:.0} / L {:.0}", vp0.window_width, vp0.window_center))
+                .size(10.4)
+                .color(FG_MUTED),
+            space::horizontal(),
+            icon_pill_btn("重置灰度", Msg::ResetActiveViewport, false),
+            icon_pill_btn("撤销", Msg::Undo, false),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center);
+
+        container(
+            column![
+                header,
+                self.view_2d_cell(0, "横断面 · AXIAL"),
+                self.view_2d_cell(1, "冠状面 · CORONAL"),
+                self.view_2d_cell(2, "矢状面 · SAGITTAL"),
+                footer,
+            ]
+            .spacing(7)
+            .padding(9)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fixed(304.0))
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(BG_RAIL)),
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+    }
+
+    /// CENTER STAGE (`Fill`): Expansive 4x MSAA 3D Stage with centered Mode+Palette pill
+    /// and bottom 6-layer quick-toggle chip dock + Exploded View / Slice Plane controls.
     fn view_3d_stage(&self) -> Element<'_, Msg> {
         let mode = self.params_3d.visual_mode;
+        let pal = self.params_3d.palette;
+
         let viewport_el: Element<'_, Msg> = if let Some((vol_key, ref vol)) = self.volume {
             volume_3d_view(
                 VolumeViewportWidget {
@@ -950,7 +1094,7 @@ impl ViewerApp {
                 Msg::Viewport3d,
             )
         } else {
-            container(text("等待 3D CT 体数据…").size(12).color(Color::from_rgb8(148, 163, 184)))
+            container(text("等待 3D CT 体数据…").size(12).color(FG_MUTED))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Alignment::Center)
@@ -958,83 +1102,136 @@ impl ViewerApp {
                 .into()
         };
 
-        // Top-left floating mode capsule: 透视 / 写实 / 星云
-        let mut mode_bar = row![
-            icon_pill_btn("透视", Msg::SetVisualMode(VolumeVisualMode::XRay), mode == VolumeVisualMode::XRay),
-            icon_pill_btn("写实", Msg::SetVisualMode(VolumeVisualMode::Realistic), mode == VolumeVisualMode::Realistic),
-            icon_pill_btn("星云", Msg::SetVisualMode(VolumeVisualMode::Nebula), mode == VolumeVisualMode::Nebula),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center);
-
-        if mode == VolumeVisualMode::Realistic {
-            mode_bar = mode_bar
-                .push(text("|").size(11).color(Color::from_rgb8(71, 85, 105)))
-                .push(icon_pill_btn("骨骼", Msg::Set3dPreset(Volume3dPreset::Bone), self.params_3d.preset == Volume3dPreset::Bone))
-                .push(icon_pill_btn("胸廓", Msg::Set3dPreset(Volume3dPreset::Thorax), self.params_3d.preset == Volume3dPreset::Thorax))
-                .push(icon_pill_btn("血管", Msg::Set3dPreset(Volume3dPreset::Vessels), self.params_3d.preset == Volume3dPreset::Vessels));
-        }
+        // Top-Center Floating Segmented Capsule: Mode (玻璃透视 / 解剖写实 / 全息星云) + Palette (临床珊瑚 / 翡翠显微 / 冰蓝经典)
+        let center_capsule = container(
+            row![
+                icon_pill_btn("玻璃透视", Msg::SetVisualMode(VolumeVisualMode::XRay), mode == VolumeVisualMode::XRay),
+                icon_pill_btn("解剖写实", Msg::SetVisualMode(VolumeVisualMode::Realistic), mode == VolumeVisualMode::Realistic),
+                icon_pill_btn("全息星云", Msg::SetVisualMode(VolumeVisualMode::Nebula), mode == VolumeVisualMode::Nebula),
+                text("·").size(14).color(FG_MUTED),
+                icon_pill_btn("临床珊瑚", Msg::SetColorPalette(AnatomyColorPalette::ClinicalCoral), pal == AnatomyColorPalette::ClinicalCoral),
+                icon_pill_btn("翡翠显微", Msg::SetColorPalette(AnatomyColorPalette::EmeraldMicro), pal == AnatomyColorPalette::EmeraldMicro),
+                icon_pill_btn("冰蓝经典", Msg::SetColorPalette(AnatomyColorPalette::ClassicCyan), pal == AnatomyColorPalette::ClassicCyan),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 6])
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba8(18, 20, 25, 0.86))),
+            border: Border {
+                radius: 10.0.into(),
+                width: 1.0,
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+            },
+            ..Default::default()
+        });
 
         let top_overlay = container(
             row![
-                container(mode_bar)
-                    .padding(4)
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(Color::from_rgba8(13, 20, 32, 0.82))),
-                        border: Border {
-                            radius: 9.0.into(),
-                            width: 1.0,
-                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
-                        },
-                        ..Default::default()
-                    }),
+                space::horizontal(),
+                center_capsule,
                 space::horizontal(),
                 icon_pill_btn(
-                    if self.params_3d.camera.orthographic { "正交" } else { "透视投影" },
+                    if self.params_3d.camera.orthographic { "正交" } else { "透视" },
                     Msg::ToggleOrtho,
                     false,
                 ),
-                icon_pill_btn("重置视角", Msg::Reset3dView, false),
+                icon_pill_btn("复位", Msg::Reset3dView, false),
+                icon_pill_btn("导出 STL", Msg::ExportStl, false),
             ]
-            .spacing(6)
+            .spacing(5)
             .align_y(Alignment::Center)
             .width(Length::Fill),
         )
         .padding([10, 12]);
 
-        // Bottom control dock: 结构拆解滑条 + 切面联动 + 标注 + 裁剪 + 导出 STL
-        let bottom_bar = container(
-            row![
-                text("结构拆解")
-                    .size(11.2)
-                    .color(Color::from_rgb8(203, 213, 225)),
-                slider(0.0_f32..=1.0_f32, self.params_3d.explode_factor, Msg::SetExplodeFactor)
-                    .step(0.02_f32)
-                    .width(105),
-                text(format!("裁剪 {:.0}%", self.params_3d.clip_depth * 100.0))
-                    .size(11)
-                    .color(Color::from_rgb8(148, 163, 184)),
-                slider(0.0_f32..=0.80_f32, self.params_3d.clip_depth, Msg::Set3dClip)
-                    .step(0.02_f32)
-                    .width(80),
-                icon_pill_btn("切面联动", Msg::ToggleSlicePlanes, self.params_3d.show_slice_planes),
-                icon_pill_btn("标注", Msg::ToggleCallouts, self.show_callouts),
-                icon_pill_btn("导出 STL", Msg::ExportStl, false),
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center),
-        )
-        .padding([7, 12])
-        .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb8(12, 19, 31))),
-            border: Border {
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
-                width: 1.0,
-                radius: 0.0.into(),
-            },
-            ..Default::default()
-        });
+        // Bottom Dock Row 1: 6 Interactive Colored Layer Chips (synced with active 3D palette!)
+        let swatches = pal.layer_swatches();
+        let mut chip_row = row![text("图层快切").size(10.8).color(FG_MUTED)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        for layer in AnatomyLayer::ALL {
+            let i = layer.index();
+            let vis = self.params_3d.layers.visible[i];
+            let [r, g, b] = swatches[i];
+            let dot = container(space().width(7).height(7)).style(move |_| container::Style {
+                background: Some(Background::Color(if vis {
+                    Color::from_rgb8(r, g, b)
+                } else {
+                    Color::from_rgb8(75, 82, 96)
+                })),
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let chip = button(
+                row![
+                    dot,
+                    text(layer.label_cn())
+                        .size(10.8)
+                        .color(if vis { FG_PRIMARY } else { FG_MUTED }),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([3, 8])
+            .style(move |_, _| button::Style {
+                background: Some(Background::Color(if vis {
+                    BG_CONTROL
+                } else {
+                    BG_CANVAS
+                })),
+                text_color: FG_PRIMARY,
+                border: Border {
+                    radius: 999.0.into(),
+                    width: 1.0,
+                    color: if vis {
+                        Color::from_rgba8(r, g, b, 0.45)
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.07)
+                    },
+                },
+                ..Default::default()
+            })
+            .on_press(Msg::ToggleLayerVisible(i));
+            chip_row = chip_row.push(chip);
+        }
+
+        // Bottom Dock Row 2: Exploded View + Clipping + Slice Plane + 3D Callouts
+        let controls_row = row![
+            text("结构拆解").size(11).color(FG_PRIMARY),
+            slider(0.0_f32..=1.0_f32, self.params_3d.explode_factor, Msg::SetExplodeFactor)
+                .step(0.02_f32)
+                .width(115),
+            text(format!("前壁裁剪 {:.0}%", self.params_3d.clip_depth * 100.0))
+                .size(10.8)
+                .color(FG_MUTED),
+            slider(0.0_f32..=0.80_f32, self.params_3d.clip_depth, Msg::Set3dClip)
+                .step(0.02_f32)
+                .width(86),
+            space::horizontal(),
+            icon_pill_btn("切面联动", Msg::ToggleSlicePlanes, self.params_3d.show_slice_planes),
+            icon_pill_btn("3D 标注", Msg::ToggleCallouts, self.show_callouts),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        let bottom_dock = container(column![chip_row, controls_row].spacing(7))
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(BG_RAIL)),
+                border: Border {
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            });
 
         let canvas_box = container(
             stack![viewport_el, top_overlay]
@@ -1044,106 +1241,62 @@ impl ViewerApp {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb8(6, 10, 17))),
+            background: Some(Background::Color(BG_CANVAS)),
             ..Default::default()
         });
 
-        column![canvas_box, bottom_bar]
+        column![canvas_box, bottom_dock]
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
     }
 
-    fn view_right_mpr_column(&self) -> Element<'_, Msg> {
-        let vp0 = &self.snapshot.viewports[0];
-        let header = row![
-            text("CT 切片").size(12.5).color(Color::from_rgb8(236, 242, 248)),
-            space::horizontal(),
-            icon_pill_btn("肺窗", Msg::SetWindowPreset("lung"), vp0.window_preset == "lung"),
-            icon_pill_btn("纵隔", Msg::SetWindowPreset("mediastinum"), vp0.window_preset == "mediastinum"),
-            icon_pill_btn("骨窗", Msg::SetWindowPreset("bone"), vp0.window_preset == "bone"),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center);
-
-        let axial = container(self.view_2d_cell(0, "横断面"))
-            .width(Length::Fill)
-            .height(Length::FillPortion(5));
-
-        let cor_sag = row![
-            self.view_2d_cell(1, "冠状面"),
-            self.view_2d_cell(2, "矢状面"),
-        ]
-        .spacing(6)
-        .width(Length::Fill)
-        .height(Length::FillPortion(3));
-
-        let selected = self.selected_nodule.and_then(|i| self.nodules.get(i));
-        let closeup = view_nodule_closeup_card(selected, self.nodule_zoom_handle.as_ref());
-
-        let wl_row = row![
-            text(format!("W {:.0} / L {:.0}", vp0.window_width, vp0.window_center))
-                .size(10.5)
-                .color(Color::from_rgb8(148, 163, 184)),
-            space::horizontal(),
-            icon_pill_btn("重置灰度", Msg::ResetActiveViewport, false),
-            icon_pill_btn("撤销", Msg::Undo, false),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center);
-
-        container(
-            column![header, axial, cor_sag, wl_row, closeup]
-                .spacing(7)
-                .padding(8)
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .width(Length::Fixed(332.0))
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb8(13, 20, 32))),
-            border: Border {
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
-                width: 1.0,
-                radius: 0.0.into(),
-            },
-            ..Default::default()
-        })
-        .into()
-    }
-
     fn view(&self) -> Element<'_, Msg> {
-        let report_btn = button(text("影像报告").size(11.8).color(Color::from_rgb8(6, 20, 18)))
-            .padding([5, 12])
-            .style(|_, _| button::Style {
-                background: Some(Background::Color(Color::from_rgb8(45, 212, 191))),
-                text_color: Color::from_rgb8(6, 20, 18),
+        let brand_emblem = container(text("Q").size(12.5).color(Color::from_rgb8(9, 16, 14)))
+            .width(Length::Fixed(22.0))
+            .height(Length::Fixed(22.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(|_| container::Style {
+                background: Some(Background::Color(EMERALD)),
                 border: Border {
-                    radius: 7.0.into(),
+                    radius: 6.0.into(),
                     ..Default::default()
                 },
                 ..Default::default()
-            })
-            .on_press(Msg::GenerateAiReport);
+            });
+
+        let report_btn = button(
+            text("✦ AI 影像报告")
+                .size(11.6)
+                .color(Color::from_rgb8(9, 16, 14)),
+        )
+        .padding([5, 13])
+        .style(|_, _| button::Style {
+            background: Some(Background::Color(EMERALD)),
+            text_color: Color::from_rgb8(9, 16, 14),
+            border: Border {
+                radius: 7.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .on_press(Msg::GenerateAiReport);
 
         let top_bar = container(
             row![
-                text("QuickDICOM").size(14.5).color(Color::from_rgb8(45, 212, 191)),
-                text("胸部 CT 三维重建").size(12).color(Color::from_rgb8(148, 163, 184)),
-                icon_pill_btn("高精演示 CT", Msg::LoadDemo, false),
-                icon_pill_btn("打开目录", Msg::PickFolder(false), false),
-                icon_pill_btn("+ 追加病例", Msg::PickFolder(true), false),
-                text("|").size(12).color(Color::from_rgb8(71, 85, 105)),
-                icon_pill_btn("三栏 3D", Msg::SetThreeColumnMode(true), self.three_column_mode),
+                brand_emblem,
+                text("QuickDICOM").size(14).color(FG_PRIMARY),
+                text("Clinical 3D Studio").size(11.2).color(FG_MUTED),
+                text("|").size(12).color(Color::from_rgb8(55, 62, 74)),
+                icon_pill_btn("打开病例", Msg::PickFolder(false), false),
+                icon_pill_btn("+ 追加", Msg::PickFolder(true), false),
+                icon_pill_btn("演示 CT", Msg::LoadDemo, false),
+                text("|").size(12).color(Color::from_rgb8(55, 62, 74)),
+                icon_pill_btn("临床三栏", Msg::SetThreeColumnMode(true), self.three_column_mode),
                 icon_pill_btn("2×2 四联", Msg::SetThreeColumnMode(false), !self.three_column_mode),
                 space::horizontal(),
                 icon_pill_btn("⚙ 模型设置", Msg::ToggleModelSettings, self.show_model_settings),
-                icon_pill_btn(
-                    if self.show_ai_sidebar { "隐藏 AI 助手" } else { "Mini QuickAgent" },
-                    Msg::ToggleAiSidebar,
-                    self.show_ai_sidebar,
-                ),
                 report_btn,
             ]
             .spacing(6)
@@ -1152,11 +1305,16 @@ impl ViewerApp {
         .width(Length::Fill)
         .padding([7, 12])
         .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb8(12, 19, 31))),
+            background: Some(Background::Color(BG_RAIL)),
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                width: 1.0,
+                radius: 0.0.into(),
+            },
             ..Default::default()
         });
 
-        // Study Tabs bar
+        // Study Tabs + Live Telemetry Strip
         let mut tabs = row![].spacing(6).align_y(Alignment::Center);
         let active_uid = self.snapshot.active_study_uid.as_deref();
         for (i, study) in self.snapshot.studies.iter().enumerate() {
@@ -1172,33 +1330,45 @@ impl ViewerApp {
             tabs = tabs.push(
                 container(
                     row![
-                        button(text(format!("{title} ({}序列)", study.series.len())).size(10.8).color(Color::WHITE))
-                            .padding([2, 7])
-                            .style(|_, _| button::Style {
-                                background: None,
-                                text_color: Color::WHITE,
-                                ..Default::default()
-                            })
-                            .on_press(Msg::SwitchStudy(uid_s)),
-                        button(text("×").size(11).color(Color::from_rgb8(203, 213, 225)))
-                            .padding([1, 5])
-                            .style(|_, _| button::Style {
-                                background: None,
-                                text_color: Color::from_rgb8(203, 213, 225),
-                                ..Default::default()
-                            })
-                            .on_press(Msg::CloseStudy(uid_c)),
+                        button(
+                            text(format!("{title} ({}序列)", study.series.len()))
+                                .size(10.6)
+                                .color(if is_active {
+                                    Color::from_rgb8(9, 16, 14)
+                                } else {
+                                    FG_PRIMARY
+                                })
+                        )
+                        .padding([2, 7])
+                        .style(move |_, _| button::Style {
+                            background: None,
+                            text_color: if is_active {
+                                Color::from_rgb8(9, 16, 14)
+                            } else {
+                                FG_PRIMARY
+                            },
+                            ..Default::default()
+                        })
+                        .on_press(Msg::SwitchStudy(uid_s)),
+                        button(text("×").size(11).color(if is_active {
+                            Color::from_rgb8(9, 16, 14)
+                        } else {
+                            FG_MUTED
+                        }))
+                        .padding([1, 5])
+                        .style(|_, _| button::Style {
+                            background: None,
+                            text_color: FG_MUTED,
+                            ..Default::default()
+                        })
+                        .on_press(Msg::CloseStudy(uid_c)),
                     ]
                     .spacing(2)
                     .align_y(Alignment::Center),
                 )
                 .padding([2, 4])
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(if is_active {
-                        Color::from_rgb8(20, 118, 88)
-                    } else {
-                        Color::from_rgb8(30, 41, 59)
-                    })),
+                    background: Some(Background::Color(if is_active { EMERALD } else { BG_CARD })),
                     border: Border {
                         radius: 6.0.into(),
                         ..Default::default()
@@ -1207,60 +1377,66 @@ impl ViewerApp {
                 }),
             );
         }
-        tabs = tabs.push(space::horizontal()).push(
-            text(&self.status)
-                .size(10.8)
-                .color(Color::from_rgb8(148, 163, 184)),
-        );
+        tabs = tabs
+            .push(space::horizontal())
+            .push(text(&self.status).size(10.6).color(FG_MUTED));
         let tab_strip = container(tabs)
             .width(Length::Fill)
             .padding([4, 12])
             .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb8(9, 15, 25))),
+                background: Some(Background::Color(BG_CANVAS)),
                 ..Default::default()
             });
 
-        let center_body: Element<'_, Msg> = if self.three_column_mode {
-            row![
-                view_left_anatomy_panel(&self.nodules, self.selected_nodule, self.params_3d.layers),
-                self.view_3d_stage(),
-                self.view_right_mpr_column(),
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        let ai_ui = MiniAiUiState {
+            config: &self.ai_config,
+            draft_config: &self.draft_config,
+            messages: &self.ai_messages,
+            input: &self.ai_input,
+            running: self.ai_running,
+            reveal_key: self.reveal_key,
+            testing_conn: self.testing_conn,
+            conn_status: self.conn_status.as_ref(),
+        };
+
+        let right_drawer = view_right_inspector_drawer(
+            self.inspector_tab,
+            &self.nodules,
+            self.selected_nodule,
+            self.nodule_zoom_handle.as_ref(),
+            self.params_3d.layers,
+            self.params_3d.palette,
+            &self.volume_dims_label,
+            ai_ui,
+        );
+
+        let main_stage: Element<'_, Msg> = if self.three_column_mode {
+            row![self.view_left_mpr_strip(), self.view_3d_stage(), right_drawer]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
         } else {
-            column![
-                row![self.view_2d_cell(0, "横断面"), self.view_2d_cell(1, "冠状面")]
-                    .spacing(6)
-                    .height(Length::Fill),
-                row![self.view_2d_cell(2, "矢状面"), self.view_3d_stage()]
-                    .spacing(6)
-                    .height(Length::Fill),
+            row![
+                column![
+                    row![self.view_2d_cell(0, "横断面 · AXIAL"), self.view_2d_cell(1, "冠状面 · CORONAL")]
+                        .spacing(6)
+                        .height(Length::Fill),
+                    row![self.view_2d_cell(2, "矢状面 · SAGITTAL"), self.view_3d_stage()]
+                        .spacing(6)
+                        .height(Length::Fill),
+                ]
+                .spacing(6)
+                .padding(6)
+                .width(Length::Fill)
+                .height(Length::Fill),
+                right_drawer,
             ]
-            .spacing(6)
-            .padding(6)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
         };
 
-        let mut workspace_row = row![center_body].width(Length::Fill).height(Length::Fill);
-        if self.show_ai_sidebar {
-            let ai_ui = MiniAiUiState {
-                config: &self.ai_config,
-                draft_config: &self.draft_config,
-                messages: &self.ai_messages,
-                input: &self.ai_input,
-                running: self.ai_running,
-                reveal_key: self.reveal_key,
-                testing_conn: self.testing_conn,
-                conn_status: self.conn_status.as_ref(),
-            };
-            workspace_row = workspace_row.push(view_ai_sidebar(ai_ui));
-        }
-
-        let main_layout = column![top_bar, tab_strip, workspace_row]
+        let main_layout = column![top_bar, tab_strip, main_stage]
             .width(Length::Fill)
             .height(Length::Fill);
 
@@ -1296,7 +1472,7 @@ pub fn run_viewer(input: Option<&str>) -> Result<()> {
         ViewerApp::update,
         ViewerApp::view,
     )
-    .title("QuickDICOM — Pure-Rust WGPU 3D Thoracic Workbench + Mini QuickAgent")
+    .title("QuickDICOM — Clinical 3D Studio (WGPU 4× MSAA + Mini QuickAgent)")
     .theme(Theme::Dark)
     .run()
     .map_err(|e| anyhow!("iced viewer failed: {e}"))

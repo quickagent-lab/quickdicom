@@ -25,11 +25,11 @@
 All images below were reconstructed **100% in Pure Rust (< 0.9 s end-to-end)** directly from raw public **TCIA `LIDC-IDRI-0068`** (`512×512×261`, `1.25 mm` contrast chest CT) DICOMs — **zero Python, zero TotalSegmentator, zero pre-baked GLTF models**:
 - `0.18 s` DICOM decode → `0.35 s` 6-layer thoracic segmentation & automatic 3D nodule detection → `0.35 s` parallel Surface Nets + Taubin smoothing (`2.17M` smooth triangles) → **WGPU 27 Hardware 4× MSAA** real-time rendering.
 
-| Fresnel X-Ray Multi-Layer Thorax + 3D Callouts (`透视模式 · 4× MSAA`) | Exploded Anatomy + Live CT Slice Plane (`结构拆解 + 切面联动`) |
+| Fresnel X-Ray Multi-Layer · Clinical Coral (`透视 · 临床珊瑚色板`) | Exploded Anatomy + Emerald CT Slice Plane (`结构拆解 + 切面联动`) |
 | :---: | :---: |
 | ![Thorax X-Ray Annotated](assets/showcase/thorax_xray_annotated.png) | ![Thorax Exploded Layers](assets/showcase/thorax_exploded_layers.png) |
 
-| Realistic Anatomical Studio PBR (`写实模式 · 4× MSAA`) | Nebula Holographic Starlight (`星云模式 · 4× MSAA`) |
+| Realistic Anatomical Studio PBR (`解剖写实 · 4× MSAA`) | Nebula Holographic Starlight (`全息星云 · 4× MSAA`) |
 | :---: | :---: |
 | ![Thorax Realistic 3D](assets/showcase/thorax_realistic_3d.png) | ![Thorax Nebula 3D](assets/showcase/thorax_nebula_3d.png) |
 
@@ -54,10 +54,10 @@ Traditional open-source medical imaging stacks (3D Slicer, VTK, ITK, OHIF) requi
   - Pure-Rust real-CT thoracic segmentation (`qa-med-core::anatomy`) strips the CT scanner table automatically, extracts a smooth closed pleural envelope, leak-proof trachea/main bronchi, MAX-pooled fine branching pulmonary vasculature, organic mediastinal heart, thoracic skeleton, and focal 3D pulmonary nodules — then runs parallel flat-array Surface Nets + volume-preserving Taubin smoothing (`~0.85 s` total on `512×512×261` CT).
   - **3 Real-Time 4× MSAA Visual Modes**: **透视 (Fresnel X-Ray Glass)** with crystal-clear ice-blue lung lobes, glowing turquoise vascular coral & golden nodules; **写实 (Anatomical Studio PBR)**; and **星云 (Nebula Hologram)** — with zero-rebuild GPU vertex-shader **Exploded View (`结构拆解`)**, live textured 3D **Axial CT Slice Plane (`切面联动`)**, and **3D Nodule Callout Pins**.
   - Keeps full `R16Float` 3D-texture volume ray-marching + CPU `rayon` fallback for headless GPU-less cloud servers and CI pipelines.
-- **3-Column Thoracic Workbench GUI + One-Click AI Report (`quickdicom viewer`)**
-  - **Left**: Quantitative pulmonary nodule list (`N01..N05` with lobe, equivalent diameter `mm` & 3D volume `mm³`) + 6 colored anatomical layer opacity/visibility controls.
-  - **Center**: Full-height WGPU 3D stage with `透视 / 写实 / 星云` switcher, clickable 3D callout labels, shared `qa-3d-iced` **`A / P / L / R / S / I`** Anatomical Orientation Cube, Exploded View slider & STL export.
-  - **Right**: 1-Large-2-Small synchronized MPR (Axial + Coronal + Sagittal with live crosshair drag) + focused **Nodule Zoom Closeup Card**, plus top-right **「影像报告」** button powered by the embedded **Mini QuickAgent**.
+- **QuickDICOM Clinical 3D Studio UI (`quickdicom viewer`, Obsidian Graphite + Surgical Emerald)**
+  - **Left (`304px`)**: Equal-width vertical **3-Slice Radiological MPR Film Strip** (`Axial / Coronal / Sagittal`) with lung/mediastinum/bone window presets, live crosshair drag, and WL/WW undo/reset.
+  - **Center (`Fill`)**: Expansive **4× MSAA 3D Stage** featuring a centered floating **Mode + 3D Palette** switcher (**`临床珊瑚` · `翡翠显微` · `冰蓝经典`**), shared `qa-3d-iced` **`A / P / L / R / S / I`** Anatomical Orientation Cube, bottom **6-layer quick-toggle colored chips**, Exploded View slider, live CT slice plane & STL export.
+  - **Right (`328px`)**: Unified **3-Tab Smart Inspector Drawer** (**`病灶检出`** with density tags, lung-window closeup & one-click AI lesion explain · **`解剖分层`** with clinical combo presets & per-layer sliders · **`AI 助手`** powered by the embedded **Mini QuickAgent**).
 - **Surface Nets Isosurface Reconstruction → Quick3D Bridge**
   - Extracts watertight, Taubin-smoothed triangle meshes at any HU threshold (`qa_3d_core::MeshData`).
   - Exports **Binary STL** (exact physical millimeters for 3D-printed surgical guides), **GLB**, and **OBJ+MTL** directly compatible with **Quick3D** (for WGSL/BVH path tracing & implant clearance collision linting).

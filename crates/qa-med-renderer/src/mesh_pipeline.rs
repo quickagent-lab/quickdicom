@@ -39,6 +39,7 @@ struct MeshUniforms {
     cam_forward: [f32; 4],
     focus_and_op: [f32; 4],
     layer_and_slice: [f32; 4],
+    palette_info: [f32; 4],
 }
 
 struct GpuLayerBuffers {
@@ -687,6 +688,7 @@ impl MedicalMeshPipeline {
                     self.world_half[0],
                     self.world_half[2],
                 ],
+                palette_info: [params.palette.as_f32(), 0.0, 0.0, 0.0],
             };
             queue.write_buffer(&self.layer_uniform_bufs[i], 0, bytemuck::bytes_of(&u));
         }

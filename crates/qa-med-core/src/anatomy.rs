@@ -1266,7 +1266,7 @@ pub fn render_nodule_zoom_rgba(vol: &Volume3d, nodule: &DetectedNodule, out_size
         }
     }
 
-    // Draw subtle amber circular reticle around the nodule center
+    // Draw subtle surgical emerald circular reticle around the nodule center
     let mid = size as f32 * 0.5;
     let ring_r = (nodule.diameter_mm * 0.5 / vol.spacing[0].max(0.2) / half_span_px * mid)
         .clamp(size as f32 * 0.14, size as f32 * 0.42);
@@ -1276,7 +1276,7 @@ pub fn render_nodule_zoom_rgba(vol: &Volume3d, nodule: &DetectedNodule, out_size
             if d < 1.25 {
                 let angle = (oy as f32 - mid).atan2(ox as f32 - mid);
                 if ((angle * 8.0).sin()) > -0.2 {
-                    img.put_pixel(ox, oy, Rgba([251, 182, 36, 255]));
+                    img.put_pixel(ox, oy, Rgba([16, 215, 148, 255]));
                 }
             }
         }

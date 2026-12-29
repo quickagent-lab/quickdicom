@@ -20,7 +20,9 @@ use qa_med_core::anatomy::{LayerControls, analyze_thorax_anatomy};
 use qa_med_core::model::{ViewportState, Volume3dPreset};
 use qa_med_core::volume3d::Volume3d;
 
-pub use annotate::{ProjectedCallout, draw_callouts_onto_image, layout_nodule_callouts};
+pub use annotate::{
+    ProjectedCallout, draw_callouts_onto_image, draw_callouts_with_palette, layout_nodule_callouts,
+};
 pub use mesh_pipeline::{MedicalMeshPipeline, render_anatomy_meshes_offscreen};
 
 /// Normalize HU `[-1024, +3072]` into `[0.0, 1.0]` for 3D texture lookup.
@@ -78,11 +80,83 @@ pub struct VolumeUniforms {
     pub focus_world: [f32; 4],
 }
 
-/// Interactive parameters passed to `MedicalVolumePipeline`.
+/// Signature 3D anatomical color palette selectable in QuickDICOM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnatomyColorPalette {
+    /// QuickDICOM signature: Coral-crimson vascular cast + platinum glass pleura + surgical emerald nodules.
+    #[default]
+    ClinicalCoral,
+    /// QuickAgent brand: Surgical emerald-jade vascular tree + pearl airways + warm coral-gold nodules.
+    EmeraldMicro,
+    /// Classic radiology: Turquoise vessels + ice-blue lung shell + amber-gold nodules.
+    ClassicCyan,
+}
+
+impl AnatomyColorPalette {
+    pub const ALL: [Self; 3] = [Self::ClinicalCoral, Self::EmeraldMicro, Self::ClassicCyan];
+
+    pub fn as_f32(self) -> f32 {
+        match self {
+            Self::ClinicalCoral => 0.0,
+            Self::EmeraldMicro => 1.0,
+            Self::ClassicCyan => 2.0,
+        }
+    }
+
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::ClinicalCoral => "临床珊瑚",
+            Self::EmeraldMicro => "翡翠显微",
+            Self::ClassicCyan => "冰蓝经典",
+        }
+    }
+
+    /// Matching UI swatch colors for `[lung, vessels, airways, heart, bone, nodules]`.
+    pub fn layer_swatches(self) -> [[u8; 3]; 6] {
+        match self {
+            Self::ClinicalCoral => [
+                [184, 202, 224], // Platinum-silver pleura
+                [236, 82, 104],  // Coral-crimson vessels
+                [242, 236, 226], // Champagne ivory airways
+                [172, 74, 128],  // Royal wine heart
+                [148, 163, 184], // Titanium skeleton
+                [16, 225, 152],  // Surgical emerald nodules
+            ],
+            Self::EmeraldMicro => [
+                [126, 206, 184], // Mint-silver pleura
+                [24, 206, 148],  // Emerald-jade vessels
+                [238, 244, 248], // Pearl airways
+                [214, 92, 108],  // Terracotta heart
+                [142, 158, 178], // Slate skeleton
+                [251, 113, 133], // Vivid rose-coral nodules
+            ],
+            Self::ClassicCyan => [
+                [86, 174, 240],
+                [45, 212, 191],
+                [236, 244, 252],
+                [228, 92, 102],
+                [176, 198, 224],
+                [251, 182, 36],
+            ],
+        }
+    }
+
+    /// Callout badge / leader accent RGBA `[primary, bright_highlight]` matching the 3D nodule color.
+    pub fn callout_accent(self) -> ([u8; 3], [u8; 3]) {
+        match self {
+            Self::ClinicalCoral => ([16, 185, 129], [110, 231, 183]),
+            Self::EmeraldMicro => ([244, 63, 94], [253, 164, 175]),
+            Self::ClassicCyan => ([245, 158, 11], [254, 240, 138]),
+        }
+    }
+}
+
+/// Interactive parameters passed to `MedicalVolumePipeline` & `MedicalMeshPipeline`.
 #[derive(Debug, Clone, Copy)]
 pub struct VolumeRenderParams {
     pub camera: Camera3D,
     pub visual_mode: VolumeVisualMode,
+    pub palette: AnatomyColorPalette,
     pub preset: Volume3dPreset,
     pub layers: LayerControls,
     pub explode_factor: f32,
@@ -100,13 +174,14 @@ impl Default for VolumeRenderParams {
     fn default() -> Self {
         let mut cam = Camera3D::default();
         cam.target = [0.0, 0.0, 0.0];
-        cam.distance = 2.05;
-        cam.yaw_deg = -14.0;
-        cam.pitch_deg = 8.0;
+        cam.distance = 1.72;
+        cam.yaw_deg = -8.0;
+        cam.pitch_deg = 6.0;
         cam.orthographic = false;
         Self {
             camera: cam,
             visual_mode: VolumeVisualMode::XRay,
+            palette: AnatomyColorPalette::ClinicalCoral,
             preset: Volume3dPreset::Bone,
             layers: LayerControls::default(),
             explode_factor: 0.0,

@@ -105,8 +105,8 @@ pub fn layout_nodule_callouts(
     out
 }
 
-/// Draw crisp leader lines, amber beacons, badge boxes, and a bottom-left scale bar directly onto
-/// an offscreen rendered `RgbaImage` (for showcase PNG exports & README documentation).
+/// Draw crisp leader lines, palette-matched beacons, badge boxes, and a bottom-left scale bar
+/// directly onto an offscreen rendered `RgbaImage`.
 pub fn draw_callouts_onto_image(
     img: &mut RgbaImage,
     camera: &Camera3D,
@@ -114,8 +114,27 @@ pub fn draw_callouts_onto_image(
     selected_idx: Option<usize>,
     explode_factor: f32,
 ) {
+    draw_callouts_with_palette(
+        img,
+        camera,
+        nodules,
+        selected_idx,
+        explode_factor,
+        crate::AnatomyColorPalette::ClinicalCoral,
+    );
+}
+
+pub fn draw_callouts_with_palette(
+    img: &mut RgbaImage,
+    camera: &Camera3D,
+    nodules: &[DetectedNodule],
+    selected_idx: Option<usize>,
+    explode_factor: f32,
+    palette: crate::AnatomyColorPalette,
+) {
     let (w, h) = img.dimensions();
     let callouts = layout_nodule_callouts(camera, nodules, explode_factor, w as f32, h as f32);
+    let ([pr, pg, pb], [hr, hg, hb]) = palette.callout_accent();
 
     let scale = if w >= 720 { 2i32 } else { 1i32 };
     let bw = 74 * scale;
@@ -124,22 +143,22 @@ pub fn draw_callouts_onto_image(
     for c in &callouts {
         let is_sel = selected_idx == Some(c.index);
         let line_col = if is_sel {
-            Rgba([251, 191, 36, 255])
+            Rgba([hr, hg, hb, 255])
         } else {
-            Rgba([217, 152, 54, 215])
+            Rgba([pr, pg, pb, 215])
         };
         let box_bg = if is_sel {
-            Rgba([245, 158, 11, 240])
+            Rgba([pr, pg, pb, 240])
         } else {
-            Rgba([12, 20, 34, 226])
+            Rgba([18, 21, 27, 230])
         };
         let box_border = if is_sel {
-            Rgba([254, 240, 138, 255])
+            Rgba([hr, hg, hb, 255])
         } else {
-            Rgba([196, 142, 62, 220])
+            Rgba([pr, pg, pb, 200])
         };
         let text_col = if is_sel {
-            Rgba([15, 23, 42, 255])
+            Rgba([10, 14, 18, 255])
         } else {
             Rgba([241, 245, 249, 255])
         };
@@ -162,20 +181,20 @@ pub fn draw_callouts_onto_image(
         draw_line_aa(img, c.anchor_px[0], c.anchor_px[1], elbow_x, attach_y as f32, line_col);
         draw_line_aa(img, elbow_x, attach_y as f32, attach_x as f32, attach_y as f32, line_col);
 
-        // Glowing amber anchor ring at 3D nodule center
+        // Glowing palette-matched anchor ring at 3D nodule center
         draw_filled_circle(
             img,
             c.anchor_px[0],
             c.anchor_px[1],
             if is_sel { 8.5 } else { 6.0 },
-            Rgba([251, 182, 36, 115]),
+            Rgba([pr, pg, pb, 120]),
         );
         draw_filled_circle(
             img,
             c.anchor_px[0],
             c.anchor_px[1],
             if is_sel { 4.5 } else { 3.2 },
-            Rgba([254, 240, 138, 255]),
+            Rgba([hr, hg, hb, 255]),
         );
 
         // Sleek badge box

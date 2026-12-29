@@ -18,7 +18,9 @@ use qa_3d_iced::{CubeLabels, OrientationCube, ProgressiveRefineState, ViewportDr
 use qa_med_core::anatomy::{DetectedNodule, analyze_thorax_anatomy};
 use qa_med_core::anatomy_mesh::{AnatomyMeshSet, extract_anatomy_meshes};
 use qa_med_core::volume3d::Volume3d;
-use qa_med_renderer::{MedicalMeshPipeline, VolumeRenderParams, layout_nodule_callouts};
+use qa_med_renderer::{
+    AnatomyColorPalette, MedicalMeshPipeline, VolumeRenderParams, layout_nodule_callouts,
+};
 
 /// Interactive events emitted by the reusable 3D medical volume viewport.
 #[derive(Debug, Clone)]
@@ -180,6 +182,7 @@ struct OverlayState {
 
 struct AnatomicalOverlay<F> {
     camera: Camera3D,
+    palette: AnatomyColorPalette,
     nodules: Arc<Vec<DetectedNodule>>,
     selected_nodule: Option<usize>,
     show_callouts: bool,
@@ -320,20 +323,21 @@ where
                 bounds.width,
                 bounds.height,
             );
+            let ([pr, pg, pb], [hr, hg, hb]) = self.palette.callout_accent();
             for c in &callouts {
                 let is_sel = self.selected_nodule == Some(c.index);
                 let line_col = if is_sel {
-                    Color::from_rgb8(251, 191, 36)
+                    Color::from_rgb8(hr, hg, hb)
                 } else {
-                    Color::from_rgba8(217, 152, 54, 0.80)
+                    Color::from_rgba8(pr, pg, pb, 0.85)
                 };
                 let box_bg = if is_sel {
-                    Color::from_rgba8(245, 158, 11, 0.92)
+                    Color::from_rgba8(pr, pg, pb, 0.94)
                 } else {
-                    Color::from_rgba8(14, 22, 36, 0.85)
+                    Color::from_rgba8(18, 21, 27, 0.88)
                 };
                 let text_col = if is_sel {
-                    Color::from_rgb8(15, 23, 42)
+                    Color::from_rgb8(10, 14, 18)
                 } else {
                     Color::from_rgb8(241, 245, 249)
                 };
@@ -358,11 +362,11 @@ where
                 );
                 frame.fill(
                     &Path::circle(anchor, if is_sel { 6.5 } else { 4.5 }),
-                    Color::from_rgba8(251, 182, 36, 0.35),
+                    Color::from_rgba8(pr, pg, pb, 0.36),
                 );
                 frame.fill(
                     &Path::circle(anchor, if is_sel { 3.5 } else { 2.6 }),
-                    Color::from_rgb8(254, 240, 138),
+                    Color::from_rgb8(hr, hg, hb),
                 );
 
                 let box_tl = Point::new(c.label_px[0], c.label_px[1]);
@@ -419,6 +423,7 @@ pub fn volume_3d_view<'a, M: 'static>(
     on_event: impl Fn(VolumeViewportEvent) -> M + 'a,
 ) -> Element<'a, M> {
     let camera = cfg.params.camera;
+    let palette = cfg.params.palette;
     let explode_factor = cfg.params.explode_factor;
     let shader_layer = iced::widget::shader(MedicalVolumeShaderProgram {
         volume: cfg.volume,
@@ -433,6 +438,7 @@ pub fn volume_3d_view<'a, M: 'static>(
 
     let overlay_layer = Canvas::new(AnatomicalOverlay {
         camera,
+        palette,
         nodules: cfg.nodules,
         selected_nodule: cfg.selected_nodule,
         show_callouts: cfg.show_callouts,

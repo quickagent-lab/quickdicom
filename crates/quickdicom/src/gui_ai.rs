@@ -1,5 +1,5 @@
-//! Built-in Mini QuickAgent right sidebar & Model Settings modal for QuickDICOM GUI.
-//! Dedicated exclusively to medical imaging operations with built-in company DeepSeek preset support.
+//! Built-in Mini QuickAgent drawer view & Model Settings modal styled in
+//! QuickAgent Lab's Obsidian Graphite + Surgical Emerald theme.
 
 use iced::widget::{
     button, checkbox, column, container, row, scrollable, space, text, text_input,
@@ -8,6 +8,7 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use qa_mini_agent::{ChatMessage, ChatRole, MiniModelConfig, ModelPresetKind};
 
 use crate::gui::Msg;
+use crate::gui_panels::{BG_CANVAS, BG_CARD, BG_CONTROL, EMERALD, EMERALD_SOFT, FG_MUTED, FG_PRIMARY};
 
 pub struct MiniAiUiState<'a> {
     pub config: &'a MiniModelConfig,
@@ -27,30 +28,21 @@ const QUICK_PROMPTS: &[(&str, &str)] = &[
     ("导出骨骼 STL", "帮我提取骨骼三维网格并导出为 quickdicom_bone.stl"),
 ];
 
-pub fn view_ai_sidebar<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
-    let bg_panel = Color::from_rgb8(15, 23, 36);
-    let bg_card = Color::from_rgb8(23, 33, 50);
-    let accent = Color::from_rgb8(29, 158, 117);
-    let fg_main = Color::from_rgb8(226, 232, 240);
-    let fg_muted = Color::from_rgb8(148, 163, 184);
-
+/// Embedded Mini QuickAgent view rendered seamlessly inside the unified Right Inspector Drawer.
+pub fn view_ai_drawer_body<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
     let intranet_badge: Element<'a, Msg> = if st.config.intranet_only {
-        container(
-            text("公司内网")
-                .size(10)
-                .color(Color::from_rgb8(125, 211, 252)),
-        )
-        .padding([2, 6])
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgba8(14, 165, 233, 0.16))),
-            border: Border {
-                radius: 5.0.into(),
-                width: 1.0,
-                color: Color::from_rgba8(56, 189, 248, 0.35),
-            },
-            ..Default::default()
-        })
-        .into()
+        container(text("公司内网").size(10).color(EMERALD_SOFT))
+            .padding([2, 6])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba8(16, 185, 129, 0.14))),
+                border: Border {
+                    radius: 5.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba8(16, 185, 129, 0.35),
+                },
+                ..Default::default()
+            })
+            .into()
     } else {
         space().width(0).into()
     };
@@ -59,46 +51,37 @@ pub fn view_ai_sidebar<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
         row![
             column![
                 row![
-                    text("Mini QuickAgent").size(13).color(fg_main),
+                    text("Mini QuickAgent").size(12.5).color(FG_PRIMARY),
                     intranet_badge,
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
                 text(format!("{} · {}", st.config.display_name, st.config.model))
-                    .size(10.5)
-                    .color(fg_muted),
+                    .size(10.2)
+                    .color(FG_MUTED),
             ]
             .spacing(2)
             .width(Length::Fill),
             icon_pill_btn("⚙ 模型", Msg::ToggleModelSettings, false),
             icon_pill_btn("清空", Msg::AiClearChat, false),
         ]
-        .spacing(6)
+        .spacing(5)
         .align_y(Alignment::Center),
     )
-    .padding([10, 12])
-    .width(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(Color::from_rgb8(19, 28, 44))),
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
-            width: 0.0,
-            radius: 0.0.into(),
-        },
-        ..Default::default()
-    });
+    .padding([6, 10])
+    .width(Length::Fill);
 
     // Quick clinical action chips
     let mut chip_row1 = row![].spacing(6);
     let mut chip_row2 = row![].spacing(6);
     for (i, &(label, prompt)) in QUICK_PROMPTS.iter().enumerate() {
-        let chip = button(text(label).size(11).color(Color::from_rgb8(167, 243, 208)))
+        let chip = button(text(label).size(10.8).color(EMERALD_SOFT))
             .padding([4, 8])
             .style(|_, _| button::Style {
-                background: Some(Background::Color(Color::from_rgba8(16, 185, 129, 0.12))),
-                text_color: Color::from_rgb8(167, 243, 208),
+                background: Some(Background::Color(Color::from_rgba8(16, 185, 129, 0.10))),
+                text_color: EMERALD_SOFT,
                 border: Border {
-                    radius: 7.0.into(),
+                    radius: 6.0.into(),
                     width: 1.0,
                     color: Color::from_rgba8(16, 185, 129, 0.28),
                 },
@@ -113,31 +96,31 @@ pub fn view_ai_sidebar<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
     }
 
     let chips = container(column![chip_row1, chip_row2].spacing(5))
-        .padding([8, 12])
+        .padding([4, 10])
         .width(Length::Fill);
 
     // Chat timeline
-    let mut feed = column![].spacing(8).width(Length::Fill).padding([4, 12]);
+    let mut feed = column![].spacing(8).width(Length::Fill).padding([4, 10]);
     if st.messages.is_empty() {
         feed = feed.push(
             container(
                 column![
-                    text("专属医疗影像 AI 助手已就绪").size(12.5).color(fg_main),
-                    text("只服务于 QuickDICOM，不触碰外部系统文件。可直接说：\n• 「切到肺窗并打开四联 MPR+3D」\n• 「把 3D 胸廓前壁裁剪 30%」\n• 「导出骨骼 STL 模型用于 3D 打印」")
-                        .size(11.2)
+                    text("专属医疗影像 AI 助手已就绪").size(12.2).color(FG_PRIMARY),
+                    text("仅服务于 QuickDICOM，不触碰外部系统文件。可直接说：\n• 「切到肺窗并查看当前序列参数」\n• 「生成胸部 CT 辅助影像所见记录」\n• 「导出骨骼 STL 模型用于 3D 打印」")
+                        .size(11.0)
                         .line_height(1.45)
-                        .color(fg_muted),
+                        .color(FG_MUTED),
                 ]
                 .spacing(6),
             )
             .padding(10)
             .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(bg_card)),
+            .style(|_| container::Style {
+                background: Some(Background::Color(BG_CARD)),
                 border: Border {
                     radius: 9.0.into(),
                     width: 1.0,
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
                 },
                 ..Default::default()
             }),
@@ -151,7 +134,7 @@ pub fn view_ai_sidebar<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
                 for tr in &msg.tools {
                     let dot = if tr.ok { "✓" } else { "✕" };
                     let col_t = if tr.ok {
-                        Color::from_rgb8(110, 231, 183)
+                        EMERALD_SOFT
                     } else {
                         Color::from_rgb8(252, 165, 165)
                     };
@@ -166,7 +149,7 @@ pub fn view_ai_sidebar<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
                         .padding([5, 8])
                         .width(Length::Fill)
                         .style(|_| container::Style {
-                            background: Some(Background::Color(Color::from_rgb8(12, 19, 31))),
+                            background: Some(Background::Color(BG_CANVAS)),
                             border: Border {
                                 radius: 6.0.into(),
                                 width: 1.0,
@@ -178,15 +161,11 @@ pub fn view_ai_sidebar<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
             }
             bubble_col = bubble_col.push(
                 text(msg.content.clone())
-                    .size(12)
+                    .size(11.8)
                     .line_height(1.45)
-                    .color(if is_user { Color::WHITE } else { fg_main }),
+                    .color(if is_user { Color::from_rgb8(9, 16, 14) } else { FG_PRIMARY }),
             );
-            let bubble_bg = if is_user {
-                Color::from_rgb8(20, 118, 88)
-            } else {
-                bg_card
-            };
+            let bubble_bg = if is_user { EMERALD } else { BG_CARD };
             feed = feed.push(
                 container(bubble_col)
                     .padding([8, 10])
@@ -196,7 +175,7 @@ pub fn view_ai_sidebar<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
                         border: Border {
                             radius: 9.0.into(),
                             width: 1.0,
-                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
                         },
                         ..Default::default()
                     }),
@@ -208,21 +187,18 @@ pub fn view_ai_sidebar<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
         feed = feed.push(
             container(
                 text("Mini QuickAgent 正在分析并操作阅片视口…")
-                    .size(11.5)
-                    .color(Color::from_rgb8(125, 211, 252)),
+                    .size(11.2)
+                    .color(EMERALD_SOFT),
             )
             .padding([6, 10])
             .width(Length::Fill),
         );
     }
 
-    let scroll = scrollable(feed)
-        .width(Length::Fill)
-        .height(Length::Fill);
+    let scroll = scrollable(feed).width(Length::Fill).height(Length::Fill);
 
-    // Input composer
     let action_btn = if st.running {
-        button(text("停止").size(12).color(Color::WHITE))
+        button(text("停止").size(11.8).color(Color::WHITE))
             .padding([7, 12])
             .style(|_, _| button::Style {
                 background: Some(Background::Color(Color::from_rgb8(220, 38, 38))),
@@ -235,11 +211,11 @@ pub fn view_ai_sidebar<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
             })
             .on_press(Msg::AiStop)
     } else {
-        button(text("发送").size(12).color(Color::WHITE))
+        button(text("发送").size(11.8).color(Color::from_rgb8(9, 16, 14)))
             .padding([7, 12])
-            .style(move |_, _| button::Style {
-                background: Some(Background::Color(accent)),
-                text_color: Color::WHITE,
+            .style(|_, _| button::Style {
+                background: Some(Background::Color(EMERALD)),
+                text_color: Color::from_rgb8(9, 16, 14),
                 border: Border {
                     radius: 7.0.into(),
                     ..Default::default()
@@ -255,39 +231,33 @@ pub fn view_ai_sidebar<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
                 .on_input(Msg::AiInputChanged)
                 .on_submit(Msg::AiSendInput)
                 .padding([7, 10])
-                .size(12)
+                .size(11.8)
                 .width(Length::Fill),
             action_btn,
         ]
         .spacing(6)
         .align_y(Alignment::Center),
     )
-    .padding([10, 12])
+    .padding(10)
     .width(Length::Fill)
     .style(|_| container::Style {
-        background: Some(Background::Color(Color::from_rgb8(19, 28, 44))),
+        background: Some(Background::Color(BG_CARD)),
+        border: Border {
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+            width: 1.0,
+            radius: 0.0.into(),
+        },
         ..Default::default()
     });
 
-    container(column![header, chips, scroll, composer].height(Length::Fill))
-        .width(Length::Fixed(330.0))
+    column![header, chips, scroll, composer]
+        .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(bg_panel)),
-            border: Border {
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-                width: 1.0,
-                radius: 0.0.into(),
-            },
-            ..Default::default()
-        })
         .into()
 }
 
 pub fn view_model_settings_modal<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
     let d = st.draft_config;
-    let fg_main = Color::from_rgb8(241, 245, 249);
-    let fg_muted = Color::from_rgb8(148, 163, 184);
 
     let mut presets_row1 = row![].spacing(6);
     let mut presets_row2 = row![].spacing(6);
@@ -304,13 +274,13 @@ pub fn view_model_settings_modal<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> 
     let status_el: Element<'a, Msg> = if st.testing_conn {
         text("正在测试模型连接…")
             .size(11.5)
-            .color(Color::from_rgb8(125, 211, 252))
+            .color(EMERALD_SOFT)
             .into()
     } else if let Some((ok, msg)) = st.conn_status {
         text(msg.clone())
             .size(11.5)
             .color(if *ok {
-                Color::from_rgb8(110, 231, 183)
+                EMERALD_SOFT
             } else {
                 Color::from_rgb8(252, 165, 165)
             })
@@ -327,19 +297,19 @@ pub fn view_model_settings_modal<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> 
     let card = container(
         column![
             row![
-                text("Mini QuickAgent · 模型设置").size(15).color(fg_main),
+                text("Mini QuickAgent · 模型设置").size(15).color(FG_PRIMARY),
                 space::horizontal(),
                 icon_pill_btn("从本机 QuickAgent 导入 DeepSeek", Msg::ModelImportQuickAgent, false),
                 icon_pill_btn("关闭", Msg::ToggleModelSettings, false),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            text("快速切换预设（配置仅保存于本机）：").size(11.5).color(fg_muted),
+            text("快速切换预设（配置仅保存于本机）：").size(11.5).color(FG_MUTED),
             column![presets_row1, presets_row2].spacing(6),
             column![
                 text("API Base URL（OpenAI 兼容，如 http://公司内网/v1 或 https://api.deepseek.com/v1）")
                     .size(11)
-                    .color(fg_muted),
+                    .color(FG_MUTED),
                 text_input("https://api.deepseek.com/v1", &d.base_url)
                     .on_input(Msg::ModelBaseUrlChanged)
                     .padding([7, 10])
@@ -348,7 +318,7 @@ pub fn view_model_settings_modal<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> 
             .spacing(4),
             column![
                 row![
-                    text("API Key（本地 Ollama / 免密内网可留空）").size(11).color(fg_muted),
+                    text("API Key（本地 Ollama / 免密内网可留空）").size(11).color(FG_MUTED),
                     space::horizontal(),
                     icon_pill_btn(
                         if st.reveal_key { "隐藏" } else { "显示" },
@@ -365,7 +335,7 @@ pub fn view_model_settings_modal<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> 
             ]
             .spacing(4),
             column![
-                text("Model Name（模型 ID）").size(11).color(fg_muted),
+                text("Model Name（模型 ID）").size(11).color(FG_MUTED),
                 text_input("deepseek-chat", &d.model)
                     .on_input(Msg::ModelNameChanged)
                     .padding([7, 10])
@@ -382,11 +352,11 @@ pub fn view_model_settings_modal<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> 
             row![
                 icon_pill_btn("测试连接", Msg::ModelTestConnection, false),
                 space::horizontal(),
-                button(text("保存并生效").size(12).color(Color::WHITE))
+                button(text("保存并生效").size(12).color(Color::from_rgb8(9, 16, 14)))
                     .padding([7, 16])
                     .style(|_, _| button::Style {
-                        background: Some(Background::Color(Color::from_rgb8(29, 158, 117))),
-                        text_color: Color::WHITE,
+                        background: Some(Background::Color(EMERALD)),
+                        text_color: Color::from_rgb8(9, 16, 14),
                         border: Border {
                             radius: 7.0.into(),
                             ..Default::default()
@@ -403,9 +373,9 @@ pub fn view_model_settings_modal<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> 
     .padding(Padding::from([18, 22]))
     .width(Length::Fixed(560.0))
     .style(|_| container::Style {
-        background: Some(Background::Color(Color::from_rgb8(17, 24, 39))),
+        background: Some(Background::Color(BG_CARD)),
         border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
             width: 1.0,
             radius: 12.0.into(),
         },
@@ -418,29 +388,33 @@ pub fn view_model_settings_modal<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> 
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.62))),
+            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.66))),
             ..Default::default()
         })
         .into()
 }
 
 pub fn icon_pill_btn<'a>(label: &'a str, msg: Msg, active: bool) -> Element<'a, Msg> {
-    button(text(label).size(11.2).color(Color::WHITE))
-        .padding([4, 9])
-        .style(move |_, _| button::Style {
-            background: Some(Background::Color(if active {
-                Color::from_rgb8(29, 158, 117)
+    button(
+        text(label)
+            .size(11.2)
+            .color(if active { Color::from_rgb8(9, 16, 14) } else { FG_PRIMARY }),
+    )
+    .padding([4, 9])
+    .style(move |_, _| button::Style {
+        background: Some(Background::Color(if active { EMERALD } else { BG_CONTROL })),
+        text_color: if active { Color::from_rgb8(9, 16, 14) } else { FG_PRIMARY },
+        border: Border {
+            radius: 6.0.into(),
+            width: 1.0,
+            color: if active {
+                EMERALD_SOFT
             } else {
-                Color::from_rgb8(30, 41, 59)
-            })),
-            text_color: Color::WHITE,
-            border: Border {
-                radius: 6.0.into(),
-                width: 1.0,
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+                Color::from_rgba(1.0, 1.0, 1.0, 0.10)
             },
-            ..Default::default()
-        })
-        .on_press(msg)
-        .into()
+        },
+        ..Default::default()
+    })
+    .on_press(msg)
+    .into()
 }
