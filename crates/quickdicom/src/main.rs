@@ -125,6 +125,22 @@ enum Commands {
         /// Optional DICOM file/directory path (defaults to built-in Chest CT demo phantom).
         input: Option<String>,
     },
+    /// Render a zero-window offscreen WGPU screenshot of the full Iced Clinical Studio UI (`--features gui`).
+    Screenshot {
+        /// Optional DICOM file/directory path.
+        #[arg(long)]
+        input: Option<String>,
+        /// Active right drawer tab: `findings` | `layers` | `assistant` | `settings`.
+        #[arg(long, default_value = "assistant")]
+        tab: String,
+        /// Output PNG path.
+        #[arg(long, short)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1440)]
+        width: u32,
+        #[arg(long, default_value_t = 900)]
+        height: u32,
+    },
 }
 
 fn load_workspace(input: &str) -> Result<MedicalWorkspace> {
@@ -505,6 +521,28 @@ fn main() -> Result<()> {
                 anyhow::bail!(
                     "GUI viewer requires the `gui` feature. Run with:\n  cargo run --features gui -p quickdicom -- viewer"
                 );
+            }
+        }
+        Commands::Screenshot {
+            input,
+            tab,
+            out,
+            width,
+            height,
+        } => {
+            #[cfg(feature = "gui")]
+            {
+                gui::capture_headless_ui_screenshot(input.as_deref(), &tab, &out, width, height)?;
+                println!(
+                    "Rendered headless UI screenshot ({width}x{height}, tab={tab}) -> {}",
+                    out.display()
+                );
+                Ok(())
+            }
+            #[cfg(not(feature = "gui"))]
+            {
+                let _ = (input, tab, out, width, height);
+                anyhow::bail!("UI screenshot requires `--features gui`");
             }
         }
     }

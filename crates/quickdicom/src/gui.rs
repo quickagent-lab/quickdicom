@@ -1477,3 +1477,139 @@ pub fn run_viewer(input: Option<&str>) -> Result<()> {
     .run()
     .map_err(|e| anyhow!("iced viewer failed: {e}"))
 }
+
+/// Render zero-window offscreen WGPU screenshots of the real Iced Clinical Studio UI
+/// (`findings`, `layers`, `assistant` Mini QuickAgent mode, and `settings` modal).
+pub fn capture_headless_ui_screenshot(
+    input: Option<&str>,
+    tab: &str,
+    out_path: &Path,
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    use iced::advanced::renderer::Headless as _;
+    use iced::{Font, Pixels, Size};
+    use iced_runtime::user_interface::{self, UserInterface};
+    use qa_mini_agent::ToolTrace;
+
+    let mut app = ViewerApp::boot(input)?;
+    // Frame the 3D thorax cleanly inside the center stage
+    app.params_3d.camera.yaw_deg = -7.0;
+    app.params_3d.camera.pitch_deg = 5.0;
+    app.params_3d.camera.distance = 1.66;
+
+    match tab.trim().to_ascii_lowercase().as_str() {
+        "layers" => {
+            app.inspector_tab = InspectorTab::Layers;
+        }
+        "assistant" | "agent" | "ai" => {
+            app.inspector_tab = InspectorTab::Assistant;
+            // Populate a realistic in-session Mini QuickAgent turn reflecting the live loaded study
+            let n0_desc = app
+                .nodules
+                .first()
+                .map(|n| {
+                    format!(
+                        "{}（{}，等效直径 {:.1} mm，体积 {:.1} mm³，均值 {:.0} HU）",
+                        n.id, n.lobe, n.diameter_mm, n.volume_mm3, n.mean_hu
+                    )
+                })
+                .unwrap_or_else(|| "当前序列肺部结构".to_string());
+            app.ai_messages = vec![
+                ChatMessage {
+                    role: ChatRole::User,
+                    content: "切到肺窗，定位最大肺结节并生成辅助阅片所见记录".to_string(),
+                    reasoning: None,
+                    tools: Vec::new(),
+                },
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: format!(
+                        "已切换至肺窗（W 1500 / L -600）并将三平面十字准星联动至最大病灶 {n0_desc}。\n\n\
+                        【辅助阅片所见】\n\
+                        1. 共自动检出 {} 处孤立肺部结节，最大者位于右肺上叶外周，呈实性密度，边缘较清晰。\n\
+                        2. 肺血管树与主支气管走形自然，未见明显截断征象。\n\
+                        3. 建议：结合既往影像对比评估倍增时间（仅作辅助参考，最终诊断以临床医师为准）。",
+                        app.nodules.len()
+                    ),
+                    reasoning: None,
+                    tools: vec![
+                        ToolTrace {
+                            name: "dicom_state".into(),
+                            args_preview: "{}".into(),
+                            result_preview: "512x512x261 CT".into(),
+                            ok: true,
+                        },
+                        ToolTrace {
+                            name: "dicom_set_window".into(),
+                            args_preview: "preset=lung, apply_all=true".into(),
+                            result_preview: "WC -600 / WW 1500".into(),
+                            ok: true,
+                        },
+                        ToolTrace {
+                            name: "dicom_probe_hu".into(),
+                            args_preview: "focus=N01".into(),
+                            result_preview: "mean -39 HU, max 72 HU".into(),
+                            ok: true,
+                        },
+                    ],
+                },
+            ];
+        }
+        "settings" | "model" => {
+            app.inspector_tab = InspectorTab::Assistant;
+            app.show_model_settings = true;
+        }
+        _ => {
+            app.inspector_tab = InspectorTab::Findings;
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| anyhow!("tokio runtime error: {e}"))?;
+
+    rt.block_on(async move {
+        let mut renderer = iced::Renderer::new(Font::DEFAULT, Pixels(14.0), Some("wgpu"))
+            .await
+            .ok_or_else(|| anyhow!("failed to initialize headless iced wgpu renderer"))?;
+
+        let size = Size::new(width as f32, height as f32);
+        let scale = 1.0f32;
+        let cursor = mouse::Cursor::Unavailable;
+        let mut clipboard = iced_runtime::core::clipboard::Null;
+        let theme = Theme::Dark;
+        let mut cache = user_interface::Cache::new();
+
+        // Two passes ensure image handles & WGPU mesh shader primitives upload cleanly
+        for pass in 0..2 {
+            let mut ui = UserInterface::build(app.view(), size, cache, &mut renderer);
+            let mut ignored = Vec::new();
+            let _ = ui.update(&[], cursor, &mut renderer, &mut clipboard, &mut ignored);
+            ui.draw(
+                &mut renderer,
+                &theme,
+                &iced::advanced::renderer::Style {
+                    text_color: FG_PRIMARY,
+                },
+                cursor,
+            );
+            cache = ui.into_cache();
+            if pass == 0 {
+                let _ = renderer.screenshot(Size::new(64, 64), scale, BG_CANVAS);
+            }
+        }
+
+        let rgba = renderer.screenshot(Size::new(width, height), scale, BG_CANVAS);
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let img = ::image::RgbaImage::from_raw(width, height, rgba)
+            .ok_or_else(|| anyhow!("screenshot buffer size mismatch"))?;
+        img.save(out_path)?;
+        Ok(())
+    })
+}

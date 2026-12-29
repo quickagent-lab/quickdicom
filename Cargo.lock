@@ -4040,6 +4040,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "iced",
+ "iced_runtime",
  "image",
  "qa-3d-core",
  "qa-3d-renderer",

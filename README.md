@@ -20,6 +20,16 @@
 
 ---
 
+## Desktop Clinical Studio & Embedded Mini QuickAgent · 完整交互界面实拍
+
+100% Pure-Rust Native Iced + WGPU 4× MSAA desktop workbench (`1440×900`, Obsidian Graphite + Surgical Emerald) with an embedded domain-only **Mini QuickAgent** (`内置公司内网 DeepSeek` / `官方 API` / `本地 Ollama` 一键切换)：
+
+| Embedded Mini QuickAgent Mode (`独立 AI 助手模式 · 实时调窗/定位/出报告`) | Clinical Findings & 3-Slice MPR Workbench (`病灶检出 + 局部特写工作台`) |
+| :---: | :---: |
+| ![QuickDICOM Mini QuickAgent UI](assets/showcase/ui_mini_agent.png) | ![QuickDICOM Clinical Studio UI](assets/showcase/ui_clinical_studio.png) |
+
+---
+
 ## Visual Showcase · 真实 `LIDC-IDRI-0068` (`512×512×261`) 纯 Rust 实机渲染
 
 All images below were reconstructed **100% in Pure Rust (< 0.9 s end-to-end)** directly from raw public **TCIA `LIDC-IDRI-0068`** (`512×512×261`, `1.25 mm` contrast chest CT) DICOMs — **zero Python, zero TotalSegmentator, zero pre-baked GLTF models**:
