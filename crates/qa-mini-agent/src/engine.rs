@@ -104,7 +104,6 @@ pub fn run_agent_turn_with_attachments(
     }
 
     let started = Instant::now();
-    let client = build_http_client(cfg, 120, 12)?;
 
     let mut messages: Vec<Value> = vec![json!({
         "role": "system",
@@ -227,12 +226,13 @@ pub fn run_agent_turn_with_attachments(
             body["tool_choice"] = json!("auto");
         }
 
-        let mut req = client.post(&endpoint).json(&body);
-        if !cfg.api_key.trim().is_empty() {
-            req = req.bearer_auth(cfg.api_key.trim());
-        }
-
-        let resp = req.send().map_err(|e| friendly_network_error(cfg, e))?;
+        let resp = send_with_proxy_fallback(cfg, 120, 10, |client| {
+            let mut req = client.post(&endpoint).json(&body);
+            if !cfg.api_key.trim().is_empty() {
+                req = req.bearer_auth(cfg.api_key.trim());
+            }
+            req
+        })?;
         let status = resp.status();
         let raw_text = resp.text().unwrap_or_default();
         if !status.is_success() {
@@ -375,18 +375,52 @@ pub fn run_agent_turn_with_attachments(
 }
 
 fn build_http_client(
-    cfg: &MiniModelConfig,
+    use_proxy: bool,
     timeout_secs: u64,
     connect_secs: u64,
 ) -> Result<reqwest::blocking::Client> {
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
-        .connect_timeout(Duration::from_secs(connect_secs));
-    // Never let Windows/corporate HTTP_PROXY hijack private LAN / localhost model endpoints.
-    if cfg.intranet_only || is_private_or_intranet_url(&cfg.normalized_base_url()) {
+        .connect_timeout(Duration::from_secs(connect_secs))
+        .http1_only()
+        .user_agent("Mozilla/5.0 (compatible; QuickDICOM/0.6)");
+    if !use_proxy {
         builder = builder.no_proxy();
     }
     builder.build().context("failed to build HTTP client")
+}
+
+/// Send an HTTP request with automatic Direct <-> OS System Proxy fallback.
+/// - For intranet/LAN URLs: tries direct (`.no_proxy()`) first, then retries via OS system proxy
+///   (helps when corporate gateways/VMs route LAN traffic through a local WinINET/PAC proxy).
+/// - For public URLs: tries OS system proxy first, then retries direct.
+fn send_with_proxy_fallback<F>(
+    cfg: &MiniModelConfig,
+    timeout_secs: u64,
+    connect_secs: u64,
+    build_req: F,
+) -> Result<reqwest::blocking::Response>
+where
+    F: Fn(&reqwest::blocking::Client) -> reqwest::blocking::RequestBuilder,
+{
+    let intranet = cfg.intranet_only || is_private_or_intranet_url(&cfg.normalized_base_url());
+    let first_proxy = !intranet;
+    let first_client = build_http_client(first_proxy, timeout_secs, connect_secs.min(5))?;
+    match build_req(&first_client).send() {
+        Ok(resp) => Ok(resp),
+        Err(first_err) => {
+            let second_client = build_http_client(!first_proxy, timeout_secs, connect_secs.min(5))?;
+            match build_req(&second_client).send() {
+                Ok(resp) => Ok(resp),
+                Err(second_err) => Err(friendly_network_error_pair(
+                    cfg,
+                    first_proxy,
+                    &first_err,
+                    &second_err,
+                )),
+            }
+        }
+    }
 }
 
 /// Query an OpenAI-compatible `/v1/models` (or Ollama `/api/tags`) endpoint and return sorted model IDs.
@@ -395,22 +429,20 @@ pub fn fetch_available_models(cfg: &MiniModelConfig) -> Result<Vec<String>> {
     if candidates.is_empty() {
         bail!("请先填写 API Base URL（例如 http://内网地址:端口/v1）");
     }
-    let client = build_http_client(cfg, 12, 6)?;
 
     let mut last_err: Option<anyhow::Error> = None;
     for endpoint in &candidates {
-        let mut req = client.get(endpoint);
-        if !cfg.api_key.trim().is_empty() {
-            req = req.bearer_auth(cfg.api_key.trim());
-        }
-        let resp = match req.send() {
+        let resp = match send_with_proxy_fallback(cfg, 12, 5, |client| {
+            let mut req = client.get(endpoint);
+            if !cfg.api_key.trim().is_empty() {
+                req = req.bearer_auth(cfg.api_key.trim());
+            }
+            req
+        }) {
             Ok(r) => r,
             Err(e) => {
-                last_err = Some(anyhow!(
-                    "请求 {endpoint} 失败：{}",
-                    friendly_network_error(cfg, e)
-                ));
-                // Network-level failure (unreachable/timeout/TLS) won't succeed on another path on the same host
+                last_err = Some(anyhow!("请求 {endpoint} 失败：{e}"));
+                // Network-level failure won't succeed on another path on the same host
                 break;
             }
         };
@@ -505,7 +537,6 @@ pub fn test_model_connection(cfg: &MiniModelConfig) -> Result<String> {
         bail!("请填写模型名称，或先点击上方「获取模型」自动拉取");
     }
     let started = Instant::now();
-    let client = build_http_client(cfg, 20, 8)?;
     let endpoint = cfg.completions_url();
     let body = json!({
         "model": cfg.model.trim(),
@@ -513,11 +544,13 @@ pub fn test_model_connection(cfg: &MiniModelConfig) -> Result<String> {
         "max_tokens": 32,
         "temperature": 0.0,
     });
-    let mut req = client.post(&endpoint).json(&body);
-    if !cfg.api_key.trim().is_empty() {
-        req = req.bearer_auth(cfg.api_key.trim());
-    }
-    let resp = req.send().map_err(|e| friendly_network_error(cfg, e))?;
+    let resp = send_with_proxy_fallback(cfg, 20, 6, |client| {
+        let mut req = client.post(&endpoint).json(&body);
+        if !cfg.api_key.trim().is_empty() {
+            req = req.bearer_auth(cfg.api_key.trim());
+        }
+        req
+    })?;
     let status = resp.status();
     let raw = resp.text().unwrap_or_default();
     if !status.is_success() {
@@ -531,15 +564,43 @@ pub fn test_model_connection(cfg: &MiniModelConfig) -> Result<String> {
     Ok(format!("连接成功 ({} · {ms} ms)", cfg.model.trim()))
 }
 
-fn friendly_network_error(cfg: &MiniModelConfig, err: reqwest::Error) -> anyhow::Error {
-    let intranet = cfg.intranet_only || is_private_or_intranet_url(&cfg.base_url);
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = Vec::new();
+    let mut cur: Option<&dyn std::error::Error> = Some(err);
+    while let Some(e) = cur {
+        let s = e.to_string();
+        if parts.last().map(String::as_str) != Some(s.as_str()) {
+            parts.push(s);
+        }
+        cur = e.source();
+    }
+    parts.join(" -> ")
+}
+
+fn friendly_network_error_pair(
+    cfg: &MiniModelConfig,
+    first_was_proxy: bool,
+    first_err: &reqwest::Error,
+    second_err: &reqwest::Error,
+) -> anyhow::Error {
+    let intranet = cfg.intranet_only || is_private_or_intranet_url(&cfg.normalized_base_url());
+    let (direct_err, proxy_err) = if first_was_proxy {
+        (second_err, first_err)
+    } else {
+        (first_err, second_err)
+    };
+    let direct_chain = format_error_chain(direct_err);
+    let proxy_chain = format_error_chain(proxy_err);
     if intranet {
         anyhow!(
-            "无法连接内置公司模型 ({})：当前网络不可达，请确认已接入公司内网，或点击右上角「⚙ 模型设置」切换为 DeepSeek 官方 / 本地 Ollama / 其他模型。\n底层错误：{err}",
-            cfg.base_url
+            "无法连接内网模型 ({})：请检查本机防火墙/安全软件(如天擎)是否拦截了 QuickDICOM.exe 联网。\n直连：{direct_chain}\n系统代理：{proxy_chain}",
+            cfg.normalized_base_url()
         )
     } else {
-        anyhow!("请求模型接口失败 ({})：{err}", cfg.base_url)
+        anyhow!(
+            "请求模型接口失败 ({})。\n系统代理：{proxy_chain}\n直连：{direct_chain}",
+            cfg.normalized_base_url()
+        )
     }
 }
 
