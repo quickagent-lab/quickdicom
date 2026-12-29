@@ -224,45 +224,104 @@ pub fn view_ai_drawer_body<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
 
     let scroll = scrollable(feed).width(Length::Fill).height(Length::Fill);
 
+    let has_payload = !st.input.trim().is_empty() || !st.pending_attachments.is_empty();
+
     let action_btn = if st.running {
-        button(text("停止").size(11.8).color(Color::WHITE))
-            .padding([7, 12])
-            .style(|_, _| button::Style {
-                background: Some(Background::Color(Color::from_rgb8(220, 38, 38))),
-                text_color: Color::WHITE,
-                border: Border {
-                    radius: 7.0.into(),
+        button(text("■ 停止").size(11.4).color(Color::WHITE))
+            .padding([6, 13])
+            .style(|_, status| {
+                let bg = match status {
+                    button::Status::Hovered => Color::from_rgb8(239, 68, 68),
+                    _ => Color::from_rgb8(220, 38, 38),
+                };
+                button::Style {
+                    background: Some(Background::Color(bg)),
+                    text_color: Color::WHITE,
+                    border: Border {
+                        radius: 999.0.into(),
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
+                }
             })
             .on_press(Msg::AiStop)
     } else {
-        button(text("发送").size(11.8).color(Color::from_rgb8(9, 16, 14)))
-            .padding([7, 12])
-            .style(|_, _| button::Style {
-                background: Some(Background::Color(EMERALD)),
-                text_color: Color::from_rgb8(9, 16, 14),
+        button(
+            text("发送 ↗")
+                .size(11.5)
+                .color(if has_payload {
+                    Color::from_rgb8(7, 18, 14)
+                } else {
+                    Color::from_rgb8(116, 128, 144)
+                }),
+        )
+        .padding([6, 14])
+        .style(move |_, status| {
+            let bg = if !has_payload {
+                Color::from_rgb8(34, 39, 49)
+            } else {
+                match status {
+                    button::Status::Hovered => Color::from_rgb8(52, 211, 153),
+                    button::Status::Pressed => Color::from_rgb8(5, 150, 105),
+                    _ => EMERALD,
+                }
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: if has_payload {
+                    Color::from_rgb8(7, 18, 14)
+                } else {
+                    Color::from_rgb8(116, 128, 144)
+                },
                 border: Border {
-                    radius: 7.0.into(),
-                    ..Default::default()
+                    radius: 999.0.into(),
+                    width: if has_payload { 0.0 } else { 1.0 },
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
                 },
                 ..Default::default()
-            })
-            .on_press(Msg::AiSendInput)
+            }
+        })
+        .on_press(Msg::AiSendInput)
     };
 
-    let mut composer_col = column![].spacing(6).width(Length::Fill);
+    // Subtle ghost-pill buttons inside the unified composer card
+    let ghost_tool_btn = |label: &'static str, msg: Msg| {
+        button(text(label).size(10.8).color(Color::from_rgb8(192, 202, 216)))
+            .padding([4, 9])
+            .style(|_, status| {
+                let (bg, border_c) = match status {
+                    button::Status::Hovered => (
+                        Color::from_rgba8(16, 185, 129, 0.14),
+                        Color::from_rgba8(16, 185, 129, 0.42),
+                    ),
+                    _ => (
+                        Color::from_rgb8(26, 30, 38),
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                    ),
+                };
+                button::Style {
+                    background: Some(Background::Color(bg)),
+                    text_color: FG_PRIMARY,
+                    border: Border {
+                        radius: 999.0.into(),
+                        width: 1.0,
+                        color: border_c,
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(msg)
+    };
 
-    // Pending uploaded attachments (images / DOCX / PDF / TXT / DICOM folders)
+    let mut card_inner = column![].spacing(6).width(Length::Fill);
+
+    // 1. Pending uploaded attachments (images / DOCX / PDF / TXT / DICOM folders)
     if !st.pending_attachments.is_empty() {
         let mut att_list = column![].spacing(4).width(Length::Fill);
         for (idx, att) in st.pending_attachments.iter().enumerate() {
             let chip = container(
                 row![
-                    text(att.chip_label())
-                        .size(10.6)
-                        .color(EMERALD_SOFT),
+                    text(att.chip_label()).size(10.6).color(EMERALD_SOFT),
                     text(format!("· {}", att.summary))
                         .size(9.8)
                         .color(FG_MUTED),
@@ -280,58 +339,103 @@ pub fn view_ai_drawer_body<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> {
                 .align_y(Alignment::Center)
                 .width(Length::Fill),
             )
-            .padding([3, 7])
+            .padding([4, 8])
             .width(Length::Fill)
             .style(|_| container::Style {
-                background: Some(Background::Color(BG_CANVAS)),
+                background: Some(Background::Color(Color::from_rgba8(16, 185, 129, 0.10))),
                 border: Border {
-                    radius: 6.0.into(),
+                    radius: 8.0.into(),
                     width: 1.0,
-                    color: Color::from_rgba8(16, 185, 129, 0.32),
+                    color: Color::from_rgba8(16, 185, 129, 0.30),
                 },
                 ..Default::default()
             });
             att_list = att_list.push(chip);
         }
-        composer_col = composer_col.push(att_list);
+        card_inner = card_inner.push(att_list);
     }
 
-    let attach_bar = row![
-        icon_pill_btn("+ 图/文档", Msg::AiPickFiles, false),
-        icon_pill_btn("+ 影像目录", Msg::AiPickFolder, false),
+    // 2. Seamless borderless input area inside the rounded obsidian card
+    let styled_input = text_input("发指令、上传报告/图片，或让 AI 自动打开病例…", st.input)
+        .on_input(Msg::AiInputChanged)
+        .on_submit(Msg::AiSendInput)
+        .padding([8, 4])
+        .size(12.2)
+        .width(Length::Fill)
+        .style(|_, status| {
+            let placeholder_col = match status {
+                text_input::Status::Focused { .. } => Color::from_rgb8(116, 128, 146),
+                _ => Color::from_rgb8(102, 112, 128),
+            };
+            text_input::Style {
+                background: Background::Color(Color::TRANSPARENT),
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: 0.0.into(),
+                },
+                icon: FG_MUTED,
+                placeholder: placeholder_col,
+                value: FG_PRIMARY,
+                selection: Color::from_rgba8(16, 185, 129, 0.35),
+            }
+        });
+
+    // 3. Integrated bottom action bar inside the same capsule card
+    let divider = container(space().width(Length::Fill).height(1)).style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.06))),
+        ..Default::default()
+    });
+
+    let vision_dot = container(space().width(6).height(6)).style(move |_| container::Style {
+        background: Some(Background::Color(if st.config.enable_vision {
+            EMERALD
+        } else {
+            Color::from_rgb8(100, 116, 139)
+        })),
+        border: Border {
+            radius: 3.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let toolbar = row![
+        ghost_tool_btn("+ 图/文档", Msg::AiPickFiles),
+        ghost_tool_btn("+ 影像目录", Msg::AiPickFolder),
         space::horizontal(),
-        text(if st.config.enable_vision { "多模态已开" } else { "文档/目录就绪" })
-            .size(9.8)
-            .color(FG_MUTED),
+        vision_dot,
+        action_btn,
     ]
     .spacing(6)
     .align_y(Alignment::Center)
     .width(Length::Fill);
 
-    composer_col = composer_col.push(attach_bar).push(
-        row![
-            text_input("发指令、传报告或让 AI 打开本地病例…", st.input)
-                .on_input(Msg::AiInputChanged)
-                .on_submit(Msg::AiSendInput)
-                .padding([7, 10])
-                .size(11.6)
-                .width(Length::Fill),
-            action_btn,
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    );
+    card_inner = card_inner.push(styled_input).push(divider).push(toolbar);
 
-    let composer = container(composer_col)
-        .padding([8, 10])
+    // Unified elevated composer card with crisp emerald-tinted border & soft shadow feel
+    let composer_card = container(card_inner)
+        .padding(Padding::from([8, 11]))
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(Color::from_rgb8(16, 19, 25))),
+            border: Border {
+                color: if has_payload {
+                    Color::from_rgba8(16, 185, 129, 0.55)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+                },
+                width: 1.0,
+                radius: 13.0.into(),
+            },
+            ..Default::default()
+        });
+
+    let composer = container(composer_card)
+        .padding(Padding::from([8, 10]))
         .width(Length::Fill)
         .style(|_| container::Style {
-            background: Some(Background::Color(BG_CARD)),
-            border: Border {
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
-                width: 1.0,
-                radius: 0.0.into(),
-            },
+            background: Some(Background::Color(Color::from_rgb8(18, 20, 25))),
             ..Default::default()
         });
 
@@ -397,8 +501,9 @@ pub fn view_model_settings_modal<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> 
                     .color(FG_MUTED),
                 text_input("https://api.deepseek.com/v1", &d.base_url)
                     .on_input(Msg::ModelBaseUrlChanged)
-                    .padding([7, 10])
-                    .size(12),
+                    .padding([8, 11])
+                    .size(12)
+                    .style(modal_input_style),
             ]
             .spacing(4),
             column![
@@ -415,16 +520,18 @@ pub fn view_model_settings_modal<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> 
                 text_input("sk-...", &d.api_key)
                     .secure(!st.reveal_key)
                     .on_input(Msg::ModelApiKeyChanged)
-                    .padding([7, 10])
-                    .size(12),
+                    .padding([8, 11])
+                    .size(12)
+                    .style(modal_input_style),
             ]
             .spacing(4),
             column![
                 text("Model Name（模型 ID）").size(11).color(FG_MUTED),
                 text_input("deepseek-chat", &d.model)
                     .on_input(Msg::ModelNameChanged)
-                    .padding([7, 10])
-                    .size(12),
+                    .padding([8, 11])
+                    .size(12)
+                    .style(modal_input_style),
             ]
             .spacing(4),
             row![
@@ -477,6 +584,26 @@ pub fn view_model_settings_modal<'a>(st: MiniAiUiState<'a>) -> Element<'a, Msg> 
             ..Default::default()
         })
         .into()
+}
+
+fn modal_input_style(_theme: &iced::Theme, status: text_input::Status) -> text_input::Style {
+    let border_col = match status {
+        text_input::Status::Focused { .. } => EMERALD,
+        text_input::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.22),
+        _ => Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+    };
+    text_input::Style {
+        background: Background::Color(BG_CANVAS),
+        border: Border {
+            color: border_col,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        icon: FG_MUTED,
+        placeholder: Color::from_rgb8(96, 106, 122),
+        value: FG_PRIMARY,
+        selection: Color::from_rgba8(16, 185, 129, 0.35),
+    }
 }
 
 pub fn icon_pill_btn<'a>(label: &'a str, msg: Msg, active: bool) -> Element<'a, Msg> {
