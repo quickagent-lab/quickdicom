@@ -1,4 +1,10 @@
 /target
+/dist
+/models
+ai_preset.json
+*.onnx
+*.nii
+*.nii.gz
 **/*.rs.bk
 .DS_Store
 Thumbs.db

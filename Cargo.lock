@@ -3958,6 +3958,7 @@ dependencies = [
  "dicom-dictionary-std",
  "dicom-object",
  "dicom-pixeldata",
+ "flate2",
  "image",
  "qa-3d-core",
  "rayon",

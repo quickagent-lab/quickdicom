@@ -17,6 +17,7 @@ pub mod dicom_io;
 pub mod isosurface;
 pub mod measure;
 pub mod model;
+pub mod nifti;
 pub mod phantom;
 pub mod render;
 pub mod routes;
@@ -24,8 +25,11 @@ pub mod volume3d;
 pub mod workspace;
 
 pub use anatomy::{
-    AnatomyAnalysis, AnatomyLayer, DetectedNodule, LayerControls, analyze_thorax_anatomy,
-    render_nodule_zoom_rgba,
+    AnatomyAnalysis, AnatomyLayer, DetectedNodule, LayerControls, SurfacePickHit,
+    analyze_thorax_anatomy, overlay_2d_slice_hud, pick_surface_ray, render_nodule_zoom_rgba,
+};
+pub use nifti::{
+    SidecarModelInventory, discover_sidecar_models, import_nifti_segmentation,
 };
 pub use anatomy_mesh::{AnatomyLayerMesh, AnatomyMeshSet, extract_anatomy_meshes};
 pub use isosurface::{

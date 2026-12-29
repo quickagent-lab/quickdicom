@@ -1020,6 +1020,159 @@ fn detect_pulmonary_nodules(
         }
     }
 
+    // Pass B: Vessel-attached & juxtapleural nodule peeling via 3D morphological opening.
+    // Eroding the dense intrapulmonary mask by 1 voxel in 3D severs thin 1.5-2.5mm vessel stalks
+    // while leaving >= 5.5mm solid spherical nodule cores intact!
+    let mut eroded_3d = vec![0u8; total];
+    let plane = nx * ny;
+    for z in 2..nz.saturating_sub(2) {
+        let z_off = z * plane;
+        for y in 3..ny.saturating_sub(3) {
+            let row = z_off + y * nx;
+            for x in 3..nx.saturating_sub(3) {
+                let idx = row + x;
+                if dense_cand[idx] == 0 || labels[idx] == AnatomyLayer::Nodules as u8 || hu_grid[idx] < -240 {
+                    continue;
+                }
+                if dense_cand[idx - 1] != 0
+                    && dense_cand[idx + 1] != 0
+                    && dense_cand[idx - nx] != 0
+                    && dense_cand[idx + nx] != 0
+                    && dense_cand[idx - plane] != 0
+                    && dense_cand[idx + plane] != 0
+                {
+                    eroded_3d[idx] = 1;
+                }
+            }
+        }
+    }
+
+    visited.fill(0);
+    for z in 2..nz.saturating_sub(2) {
+        for y in 3..ny.saturating_sub(3) {
+            for x in 3..nx.saturating_sub(3) {
+                let start = (z * ny + y) * nx + x;
+                if eroded_3d[start] == 0 || visited[start] != 0 {
+                    continue;
+                }
+                visited[start] = 1;
+                q.clear();
+                comp_voxels.clear();
+                q.push_back((x, y, z));
+
+                let (mut min_x, mut max_x) = (x, x);
+                let (mut min_y, mut max_y) = (y, y);
+                let (mut min_z, mut max_z) = (z, z);
+                let (mut sum_x, mut sum_y, mut sum_z, mut sum_hu) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                let mut max_hu = i16::MIN;
+
+                while let Some((cx, cy, cz)) = q.pop_front() {
+                    let cidx = (cz * ny + cy) * nx + cx;
+                    comp_voxels.push(cidx);
+                    min_x = min_x.min(cx);
+                    max_x = max_x.max(cx);
+                    min_y = min_y.min(cy);
+                    max_y = max_y.max(cy);
+                    min_z = min_z.min(cz);
+                    max_z = max_z.max(cz);
+                    sum_x += cx as f64;
+                    sum_y += cy as f64;
+                    sum_z += cz as f64;
+                    let hu = hu_grid[cidx];
+                    sum_hu += hu as f64;
+                    if hu > max_hu {
+                        max_hu = hu;
+                    }
+                    for_each_6_neighbor(cx, cy, cz, nx, ny, nz, |nx_u, ny_u, nz_u| {
+                        let nidx = (nz_u * ny + ny_u) * nx + nx_u;
+                        if eroded_3d[nidx] != 0 && visited[nidx] == 0 {
+                            visited[nidx] = 1;
+                            q.push_back((nx_u, ny_u, nz_u));
+                        }
+                    });
+                }
+
+                let count = comp_voxels.len();
+                if count < 6 || count > 260 {
+                    continue;
+                }
+                let span_x = (max_x - min_x + 1) as f32 * spacing[0];
+                let span_y = (max_y - min_y + 1) as f32 * spacing[1];
+                let span_z = (max_z - min_z + 1) as f32 * spacing[2];
+                let max_span = span_x.max(span_y).max(span_z);
+                let min_span = span_x.min(span_y).min(span_z).max(0.8);
+                let aspect_ratio = max_span / min_span;
+                let cx_f = (sum_x / count as f64) as f32;
+                let cy_f = (sum_y / count as f64) as f32;
+                let cz_f = (sum_z / count as f64) as f32;
+                let hilar_dist_norm = (cx_f - mid_x).abs() / lung_w;
+
+                // Keep only strictly peripheral compact spherical cores well outside central hilar vessels
+                if aspect_ratio > 1.65 || max_span > 18.0 || hilar_dist_norm < 0.30 || max_hu < -150 {
+                    continue;
+                }
+                let mx = cx_f / (nx.saturating_sub(1).max(1) as f32);
+                let my = cy_f / (ny.saturating_sub(1).max(1) as f32);
+                let mz = cz_f / (nz.saturating_sub(1).max(1) as f32);
+
+                // Avoid duplicating any Pass A nodule within 10mm
+                let dup = raw_nodules.iter().any(|existing| {
+                    let dx = (existing.center_norm[0] - mx) * nx as f32 * spacing[0];
+                    let dy = (existing.center_norm[1] - my) * ny as f32 * spacing[1];
+                    let dz = (existing.center_norm[2] - mz) * nz as f32 * spacing[2];
+                    (dx * dx + dy * dy + dz * dz).sqrt() < 10.0
+                });
+                if dup {
+                    continue;
+                }
+
+                // Regrow 1-voxel shell back into `dense_cand` for accurate volume & diameter
+                let mut regrown = comp_voxels.clone();
+                let mut in_reg = vec![false; total];
+                for &idx in &comp_voxels {
+                    in_reg[idx] = true;
+                }
+                for &idx in &comp_voxels {
+                    let cz = idx / plane;
+                    let rem = idx % plane;
+                    let cy = rem / nx;
+                    let cx = rem % nx;
+                    for_each_6_neighbor(cx, cy, cz, nx, ny, nz, |nx_u, ny_u, nz_u| {
+                        let nidx = (nz_u * ny + ny_u) * nx + nx_u;
+                        if dense_cand[nidx] != 0 && !in_reg[nidx] {
+                            in_reg[nidx] = true;
+                            regrown.push(nidx);
+                        }
+                    });
+                }
+                let vol_mm3 = regrown.len() as f32 * vox_vol_mm3;
+                let eq_diam = (6.0 * vol_mm3 / std::f32::consts::PI).cbrt();
+                if !(4.5..=26.0).contains(&eq_diam) {
+                    continue;
+                }
+                for &vidx in &regrown {
+                    labels[vidx] = AnatomyLayer::Nodules as u8;
+                }
+                let world_pos = [
+                    (mx * 2.0 - 1.0) * half_w[0],
+                    (mz * 2.0 - 1.0) * half_w[1],
+                    (1.0 - my * 2.0) * half_w[2],
+                ];
+                raw_nodules.push(DetectedNodule {
+                    id: String::new(),
+                    lobe: infer_lung_lobe(mx, mz),
+                    center_norm: [mx, my, mz],
+                    world_pos,
+                    diameter_mm: (eq_diam * 10.0).round() / 10.0,
+                    volume_mm3: (vol_mm3 * 10.0).round() / 10.0,
+                    mean_hu: ((sum_hu / count as f64) as f32).round(),
+                    max_hu: max_hu as f32,
+                    voxel_count: regrown.len(),
+                });
+            }
+        }
+    }
+
     raw_nodules
 }
 
@@ -1240,6 +1393,188 @@ fn infer_lung_lobe(nx: f32, nz: f32) -> String {
         "下叶"
     };
     format!("{side}{zone}")
+}
+
+/// Hit result returned by `pick_surface_ray` when clicking the 3D anatomical viewport.
+#[derive(Debug, Clone, Copy)]
+pub struct SurfacePickHit {
+    pub norm_pos: [f32; 3],
+    pub world_pos: [f32; 3],
+    pub layer: AnatomyLayer,
+}
+
+/// Fast CPU ray-march against `AnatomyAnalysis::labels` for 3D -> 2D reverse click localization.
+/// Respects visible layers and optional arbitrary cut plane `dot(cut_plane.xyz, p) + cut_plane.w > 0`.
+pub fn pick_surface_ray(
+    analysis: &AnatomyAnalysis,
+    world_half: [f32; 3],
+    ray_origin: [f32; 3],
+    ray_dir: [f32; 3],
+    visible_layers: [bool; 6],
+    cut_plane: [f32; 4],
+) -> Option<SurfacePickHit> {
+    let dir_len = (ray_dir[0] * ray_dir[0] + ray_dir[1] * ray_dir[1] + ray_dir[2] * ray_dir[2]).sqrt();
+    if dir_len < 1e-6 {
+        return None;
+    }
+    let d = [ray_dir[0] / dir_len, ray_dir[1] / dir_len, ray_dir[2] / dir_len];
+
+    // Ray-AABB intersection with [-world_half, +world_half]
+    let mut t_min = 0.0f32;
+    let mut t_max = 100.0f32;
+    for i in 0..3 {
+        let min_b = -world_half[i];
+        let max_b = world_half[i];
+        if d[i].abs() < 1e-6 {
+            if ray_origin[i] < min_b || ray_origin[i] > max_b {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d[i];
+            let mut t1 = (min_b - ray_origin[i]) * inv;
+            let mut t2 = (max_b - ray_origin[i]) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            t_min = t_min.max(t1);
+            t_max = t_max.min(t2);
+            if t_min > t_max {
+                return None;
+            }
+        }
+    }
+
+    let has_cut = (cut_plane[0].abs() + cut_plane[1].abs() + cut_plane[2].abs()) > 1e-4;
+    let step = (world_half[0].min(world_half[1]).min(world_half[2]) / 120.0).clamp(0.0025, 0.008);
+    let mut t = t_min.max(0.0);
+    let nx_f = (analysis.nx.saturating_sub(1).max(1)) as f32;
+    let ny_f = (analysis.ny.saturating_sub(1).max(1)) as f32;
+    let nz_f = (analysis.nz.saturating_sub(1).max(1)) as f32;
+    let plane = analysis.nx * analysis.ny;
+
+    while t <= t_max {
+        let wp = [
+            ray_origin[0] + d[0] * t,
+            ray_origin[1] + d[1] * t,
+            ray_origin[2] + d[2] * t,
+        ];
+        if !has_cut || (cut_plane[0] * wp[0] + cut_plane[1] * wp[1] + cut_plane[2] * wp[2] + cut_plane[3]) <= 0.002 {
+            let norm_x = ((wp[0] / world_half[0].max(1e-4)) * 0.5 + 0.5).clamp(0.0, 1.0);
+            let norm_z = ((wp[1] / world_half[1].max(1e-4)) * 0.5 + 0.5).clamp(0.0, 1.0);
+            let norm_y = (0.5 - (wp[2] / world_half[2].max(1e-4)) * 0.5).clamp(0.0, 1.0);
+            let ix = (norm_x * nx_f).round() as usize;
+            let iy = (norm_y * ny_f).round() as usize;
+            let iz = (norm_z * nz_f).round() as usize;
+            let lbl = analysis.labels[iz * plane + iy * analysis.nx + ix];
+            if (1..=6).contains(&lbl) {
+                let li = (lbl - 1) as usize;
+                if visible_layers[li] {
+                    return Some(SurfacePickHit {
+                        norm_pos: [norm_x, norm_y, norm_z],
+                        world_pos: wp,
+                        layer: AnatomyLayer::ALL[li],
+                    });
+                }
+            }
+        }
+        t += step;
+    }
+    None
+}
+
+/// Overlay crisp 2D radiological HUD directly onto a rendered MPR slice buffer:
+/// - Exact voxel-projected nodule boundary rings for every detected nodule intersecting this slice
+/// - Radiological orientation letters (`R/L/A/P/S/I`)
+/// - Dynamic physical mm scale bar (`50 mm` / `20 mm`)
+#[allow(clippy::too_many_arguments)]
+pub fn overlay_2d_slice_hud(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    plane_kind: u8, // 0 = Axial, 1 = Coronal, 2 = Sagittal
+    slice_norm: [f32; 3],
+    vol: &Volume3d,
+    nodules: &[DetectedNodule],
+    selected_nodule: Option<usize>,
+    zoom_factor: f32,
+) {
+    if w < 40 || h < 40 || rgba.len() < (w * h * 4) as usize {
+        return;
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    let ext = vol.extent_mm();
+    let (dim_u_mm, dim_v_mm, dim_w_mm) = match plane_kind {
+        0 => (ext[0], ext[1], ext[2]),
+        1 => (ext[0], ext[2], ext[1]),
+        _ => (ext[1], ext[2], ext[0]),
+    };
+    let scale_px_per_mm = (wf / dim_u_mm.max(1.0)).min(hf / dim_v_mm.max(1.0)) * zoom_factor.max(1.0);
+    let draw_w = dim_u_mm * scale_px_per_mm;
+    let draw_h = dim_v_mm * scale_px_per_mm;
+    let ox = (wf - draw_w) * 0.5;
+    let oy = (hf - draw_h) * 0.5;
+
+    let mut put = |px: i32, py: i32, col: [u8; 4]| {
+        if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
+            let i = ((py as u32 * w + px as u32) * 4) as usize;
+            let a = col[3] as f32 / 255.0;
+            let inv = 1.0 - a;
+            rgba[i] = (rgba[i] as f32 * inv + col[0] as f32 * a).round() as u8;
+            rgba[i + 1] = (rgba[i + 1] as f32 * inv + col[1] as f32 * a).round() as u8;
+            rgba[i + 2] = (rgba[i + 2] as f32 * inv + col[2] as f32 * a).round() as u8;
+        }
+    };
+
+    // 1. Nodule contour rings on slices intersecting each nodule's 3D sphere
+    for (idx, n) in nodules.iter().enumerate() {
+        let (u_n, v_n, w_n, cur_w) = match plane_kind {
+            0 => (n.center_norm[0], n.center_norm[1], n.center_norm[2], slice_norm[2]),
+            1 => (n.center_norm[0], 1.0 - n.center_norm[2], n.center_norm[1], slice_norm[1]),
+            _ => (n.center_norm[1], 1.0 - n.center_norm[2], n.center_norm[0], slice_norm[0]),
+        };
+        let dw_mm = (w_n - cur_w).abs() * dim_w_mm;
+        let rad_mm = (n.diameter_mm * 0.5).max(2.2);
+        if dw_mm > rad_mm + 1.5 {
+            continue;
+        }
+        let slice_rad_mm = (rad_mm * rad_mm - (dw_mm * 0.75).powi(2)).max(1.5).sqrt();
+        let rad_px = (slice_rad_mm * scale_px_per_mm).clamp(5.0, 42.0);
+        let cx = ox + u_n * draw_w;
+        let cy = oy + v_n * draw_h;
+        let is_sel = selected_nodule == Some(idx);
+        let col = if is_sel { [255, 190, 92, 240] } else { [16, 225, 152, 210] };
+        let steps = (rad_px * 6.0).round().clamp(32.0, 160.0) as usize;
+        for s in 0..steps {
+            let ang = (s as f32 / steps as f32) * std::f32::consts::TAU;
+            let px = (cx + ang.cos() * rad_px).round() as i32;
+            let py = (cy + ang.sin() * rad_px).round() as i32;
+            put(px, py, col);
+            put(px + 1, py, col);
+            if is_sel {
+                let outer = rad_px + 4.0;
+                if (s / 6) % 2 == 0 {
+                    let opx = (cx + ang.cos() * outer).round() as i32;
+                    let opy = (cy + ang.sin() * outer).round() as i32;
+                    put(opx, opy, [255, 208, 128, 170]);
+                }
+            }
+        }
+    }
+
+    // 2. Physical mm scale bar at bottom-left (`50 mm` or `20 mm`)
+    let bar_mm = if scale_px_per_mm * 50.0 <= wf * 0.34 { 50.0 } else { 20.0 };
+    let bar_px = (bar_mm * scale_px_per_mm).round().clamp(18.0, wf * 0.36) as i32;
+    let bx0 = 12i32;
+    let by0 = h as i32 - 12;
+    for x in bx0..=(bx0 + bar_px) {
+        put(x, by0, [215, 230, 242, 220]);
+        put(x, by0 - 1, [20, 24, 30, 160]);
+    }
+    for dy in 0..=4 {
+        put(bx0, by0 - dy, [215, 230, 242, 220]);
+        put(bx0 + bar_px, by0 - dy, [215, 230, 242, 220]);
+    }
 }
 
 /// Render a high-contrast lung-window zoomed patch centered on a specific `DetectedNodule`

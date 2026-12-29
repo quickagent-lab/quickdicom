@@ -30,6 +30,7 @@ pub enum VolumeViewportEvent {
     Zoom { delta: f32 },
     SnapAnatomicalView(StandardView),
     SelectNodule(usize),
+    PickSurface { ray_origin: [f32; 3], ray_dir: [f32; 3] },
 }
 
 pub struct MedicalVolumeGpuPipeline {
@@ -96,7 +97,8 @@ impl Primitive for MedicalVolumePrimitive {
                 queue,
                 &self.volume,
                 self.volume_key,
-                self.params.slice_norm[2],
+                self.params.slice_axis,
+                self.params.slice_norm,
             );
         }
         pipeline
@@ -179,6 +181,7 @@ impl<M: 'static> shader::Program<M> for MedicalVolumeShaderProgram<M> {
 #[derive(Default)]
 struct OverlayState {
     drag: Option<ViewportDragKind>,
+    press_pos: Option<Point>,
     last_pos: Option<Point>,
     hovered_face: Option<StandardView>,
 }
@@ -192,6 +195,7 @@ struct AnatomicalOverlay<F> {
     crosshair_world: Option<[f32; 3]>,
     crosshair_hu: Option<f32>,
     explode_factor: f32,
+    volume_max_mm: f32,
     on_event: F,
 }
 
@@ -249,6 +253,7 @@ where
                     }
                 }
                 state.drag = Some(ViewportDragKind::Orbit);
+                state.press_pos = Some(pos);
                 state.last_pos = Some(pos);
                 Some(CanvasAction::capture())
             }
@@ -257,6 +262,7 @@ where
             )) => {
                 let pos = cursor.position_in(bounds)?;
                 state.drag = Some(ViewportDragKind::Pan);
+                state.press_pos = None;
                 state.last_pos = Some(pos);
                 Some(CanvasAction::capture())
             }
@@ -282,9 +288,38 @@ where
                 }
                 None
             }
-            CanvasEvent::Mouse(mouse::Event::ButtonReleased(_)) => {
-                if state.drag.take().is_some() {
-                    state.last_pos = None;
+            CanvasEvent::Mouse(mouse::Event::ButtonReleased(btn)) => {
+                let was_drag = state.drag.take();
+                let press = state.press_pos.take();
+                let last = state.last_pos.take();
+                if was_drag == Some(ViewportDragKind::Orbit)
+                    && *btn == mouse::Button::Left
+                    && let (Some(p0), Some(p1)) = (press, last)
+                    && p0.distance(p1) < 4.5
+                {
+                    // Clean single-click on 3D anatomy -> unproject ray for 3D -> 2D localization!
+                    let aspect = (bounds.width / bounds.height.max(1.0)).max(0.1);
+                    let inv_vp = self.camera.view_proj(aspect).inverse();
+                    let ndc_x = (p1.x / bounds.width.max(1.0)) * 2.0 - 1.0;
+                    let ndc_y = 1.0 - (p1.y / bounds.height.max(1.0)) * 2.0;
+                    let near_h = inv_vp * Vec3::new(ndc_x, ndc_y, 0.0).extend(1.0);
+                    let far_h = inv_vp * Vec3::new(ndc_x, ndc_y, 1.0).extend(1.0);
+                    if near_h.w.abs() > 1e-6 && far_h.w.abs() > 1e-6 {
+                        let p_near = near_h.truncate() / near_h.w;
+                        let p_far = far_h.truncate() / far_h.w;
+                        let dir = (p_far - p_near).normalize_or_zero();
+                        return Some(
+                            CanvasAction::publish((self.on_event)(
+                                VolumeViewportEvent::PickSurface {
+                                    ray_origin: p_near.to_array(),
+                                    ray_dir: dir.to_array(),
+                                },
+                            ))
+                            .and_capture(),
+                        );
+                    }
+                }
+                if was_drag.is_some() {
                     return Some(CanvasAction::capture());
                 }
                 None
@@ -472,6 +507,81 @@ where
             Rectangle::with_size(bounds.size()),
             state.hovered_face,
         );
+
+        // 4. Dynamic Physical Millimeter Scale Bar (bottom-left) + Anatomical View Readout
+        if bounds.width > 240.0 && bounds.height > 180.0 {
+            let aspect = (bounds.width / bounds.height.max(1.0)).max(0.1);
+            let vp = self.camera.view_proj(aspect);
+            let right_dir = {
+                let eye = self.camera.eye();
+                let target = Vec3::from_array(self.camera.target);
+                let fwd = (target - eye).normalize_or_zero();
+                fwd.cross(Vec3::Y).normalize_or_zero()
+            };
+            let proj_x = |p: Vec3| -> Option<f32> {
+                let c = vp * p.extend(1.0);
+                (c.w.abs() > 1e-4).then(|| (c.x / c.w * 0.5 + 0.5) * bounds.width)
+            };
+            let center = Vec3::from_array(self.camera.target);
+            if let (Some(x0), Some(x1)) = (proj_x(center), proj_x(center + right_dir * 0.1)) {
+                let px_per_world = (x1 - x0).abs() * 10.0;
+                let px_per_mm = px_per_world / self.volume_max_mm.max(50.0);
+                if px_per_mm > 0.05 {
+                    let candidates = [5.0f32, 10.0, 20.0, 50.0, 100.0];
+                    let bar_mm = candidates
+                        .into_iter()
+                        .rfind(|&m| m * px_per_mm <= 110.0)
+                        .unwrap_or(5.0);
+                    let bar_px = (bar_mm * px_per_mm).clamp(24.0, 118.0);
+                    let bx = 18.0f32;
+                    let by = bounds.height - 20.0;
+                    let bar_path = Path::new(|b| {
+                        b.move_to(Point::new(bx, by - 5.0));
+                        b.line_to(Point::new(bx, by));
+                        b.line_to(Point::new(bx + bar_px, by));
+                        b.line_to(Point::new(bx + bar_px, by - 5.0));
+                    });
+                    frame.stroke(
+                        &bar_path,
+                        Stroke::default()
+                            .with_color(Color::from_rgba8(210, 224, 236, 0.82))
+                            .with_width(1.3),
+                    );
+                    frame.fill_text(Text {
+                        content: format!("{:.0} mm", bar_mm),
+                        position: Point::new(bx + bar_px * 0.5, by - 12.0),
+                        color: Color::from_rgba8(206, 220, 234, 0.88),
+                        size: iced::Pixels(10.5),
+                        align_x: iced::alignment::Horizontal::Center.into(),
+                        align_y: iced::alignment::Vertical::Center,
+                        ..Text::default()
+                    });
+                }
+            }
+
+            // Anatomical view direction + zoom % beside orientation cube
+            let eye_dir = (self.camera.eye() - Vec3::from_array(self.camera.target)).normalize_or_zero();
+            let dir_label = if eye_dir.z.abs() >= eye_dir.x.abs() && eye_dir.z.abs() >= eye_dir.y.abs() {
+                if eye_dir.z >= 0.0 { "前视" } else { "后视" }
+            } else if eye_dir.x.abs() >= eye_dir.y.abs() {
+                if eye_dir.x >= 0.0 { "左侧视" } else { "右侧视" }
+            } else if eye_dir.y >= 0.0 {
+                "头侧视"
+            } else {
+                "足侧视"
+            };
+            let zoom_pct = ((1.72 / self.camera.distance.max(0.25)) * 100.0).round();
+            frame.fill_text(Text {
+                content: format!("{dir_label} · {zoom_pct:.0}%"),
+                position: Point::new(bounds.width - 54.0, bounds.height - 9.0),
+                color: Color::from_rgba8(152, 166, 184, 0.85),
+                size: iced::Pixels(10.0),
+                align_x: iced::alignment::Horizontal::Center.into(),
+                align_y: iced::alignment::Vertical::Center,
+                ..Text::default()
+            });
+        }
+
         vec![frame.into_geometry()]
     }
 }
@@ -499,6 +609,8 @@ pub fn volume_3d_view<'a, M: 'static>(
     let camera = cfg.params.camera;
     let palette = cfg.params.palette;
     let explode_factor = cfg.params.explode_factor;
+    let ext = cfg.volume.extent_mm();
+    let volume_max_mm = ext[0].max(ext[1]).max(ext[2]).max(50.0);
     let shader_layer = iced::widget::shader(MedicalVolumeShaderProgram {
         volume: cfg.volume,
         meshes: cfg.meshes,
@@ -519,6 +631,7 @@ pub fn volume_3d_view<'a, M: 'static>(
         crosshair_world: cfg.crosshair_world,
         crosshair_hu: cfg.crosshair_hu,
         explode_factor,
+        volume_max_mm,
         on_event,
     })
     .width(Length::Fill)

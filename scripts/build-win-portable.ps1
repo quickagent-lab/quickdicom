@@ -76,6 +76,18 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 Copy-Item $GuiExe (Join-Path $StageDir "QuickDICOM.exe")
 Copy-Item $CliExe (Join-Path $StageDir "quickdicom-cli.exe")
 
+# Optional sidecar models/ (ONNX weights or segment_server.json) & local ai_preset.json
+$LocalModelsDir = Join-Path $RepoRoot "models"
+if (Test-Path $LocalModelsDir) {
+    Write-Host "  Bundling sidecar models/ directory into portable package..." -ForegroundColor Green
+    Copy-Item -Recurse -Force $LocalModelsDir (Join-Path $StageDir "models")
+}
+$LocalPreset = Join-Path $RepoRoot "ai_preset.json"
+if (Test-Path $LocalPreset) {
+    Write-Host "  Bundling local ai_preset.json into portable package..." -ForegroundColor Green
+    Copy-Item -Force $LocalPreset (Join-Path $StageDir "ai_preset.json")
+}
+
 # Sidecar AI preset template (no secrets hardcoded; colleagues can rename to ai_preset.json)
 $PresetTemplate = @'
 {

@@ -40,12 +40,15 @@ struct MeshUniforms {
     focus_and_op: [f32; 4],
     layer_and_slice: [f32; 4],
     palette_info: [f32; 4],
+    cut_plane: [f32; 4],
 }
 
 struct GpuLayerBuffers {
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
     index_count: u32,
+    pbuf: wgpu::Buffer,
+    particle_count: u32,
 }
 
 struct MsaaTargets {
@@ -67,6 +70,7 @@ pub struct MedicalMeshPipeline {
     opaque_pipeline: wgpu::RenderPipeline,
     glass_pipeline: wgpu::RenderPipeline,
     nebula_pipeline: wgpu::RenderPipeline,
+    nebula_points_pipeline: wgpu::RenderPipeline,
     slice_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
     blit_bgl: wgpu::BindGroupLayout,
@@ -82,10 +86,10 @@ pub struct MedicalMeshPipeline {
     world_half: [f32; 3],
     // Cached Render Targets
     targets: Option<MsaaTargets>,
-    // Cached Axial CT slice plane texture
+    // Cached 3-axis CT slice plane texture
     slice_tex: Option<wgpu::Texture>,
     slice_bg: Option<wgpu::BindGroup>,
-    uploaded_slice_key: (u64, usize),
+    uploaded_slice_key: (u64, u8, usize),
     // Last frame render state
     last_mode: VolumeVisualMode,
     last_opacities: [f32; 6],
@@ -358,7 +362,56 @@ impl MedicalMeshPipeline {
             cache: None,
         });
 
-        // 5. Synchronized Axial CT Slice Plane Pass
+        // 4b. Nebula Starlight Point-Cloud Particle Pipeline (Instanced Additive Billboards)
+        let particle_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<AnatomyGpuVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &v_attrs,
+        };
+        let nebula_points_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("quickdicom_nebula_points_pipeline"),
+            layout: Some(&mesh_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_nebula_point"),
+                buffers: &[particle_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_nebula_point"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: INTERNAL_FORMAT,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::OVER,
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: msaa_state,
+            multiview: None,
+            cache: None,
+        });
+
+        // 5. Synchronized 3-Axis CT Slice Plane Pass
         let slice_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("quickdicom_slice_plane_pipeline"),
             layout: Some(&slice_layout),
@@ -461,6 +514,7 @@ impl MedicalMeshPipeline {
             opaque_pipeline,
             glass_pipeline,
             nebula_pipeline,
+            nebula_points_pipeline,
             slice_pipeline,
             blit_pipeline,
             blit_bgl,
@@ -475,7 +529,7 @@ impl MedicalMeshPipeline {
             targets: None,
             slice_tex: None,
             slice_bg: None,
-            uploaded_slice_key: (0, usize::MAX),
+            uploaded_slice_key: (0, 0, usize::MAX),
             last_mode: VolumeVisualMode::XRay,
             last_opacities: [1.0; 6],
             last_show_slice: false,
@@ -499,34 +553,76 @@ impl MedicalMeshPipeline {
         self.uploaded_mesh_key = mesh_key;
     }
 
-    /// Upload the active axial CT slice (lung window WC -600, WW 1500) for `切面联动`.
+    /// Upload the active CT slice (`0 = Axial`, `1 = Coronal`, `2 = Sagittal`, lung window WC -600, WW 1500).
     pub fn ensure_slice_texture(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         vol: &Volume3d,
         vol_key: u64,
-        slice_norm_z: f32,
+        slice_axis: u8,
+        slice_norm: [f32; 3],
     ) {
-        let z = ((slice_norm_z.clamp(0.0, 1.0) * (vol.nz.saturating_sub(1)) as f32).round()
-            as usize)
-            .min(vol.nz.saturating_sub(1));
-        if self.uploaded_slice_key == (vol_key, z) && self.slice_bg.is_some() {
+        let axis = slice_axis.min(2);
+        let idx = match axis {
+            0 => ((slice_norm[2].clamp(0.0, 1.0) * vol.nz.saturating_sub(1) as f32).round() as usize)
+                .min(vol.nz.saturating_sub(1)),
+            1 => ((slice_norm[1].clamp(0.0, 1.0) * vol.ny.saturating_sub(1) as f32).round() as usize)
+                .min(vol.ny.saturating_sub(1)),
+            _ => ((slice_norm[0].clamp(0.0, 1.0) * vol.nx.saturating_sub(1) as f32).round() as usize)
+                .min(vol.nx.saturating_sub(1)),
+        };
+        if self.uploaded_slice_key == (vol_key, axis, idx) && self.slice_bg.is_some() {
             return;
         }
-        let w = vol.nx as u32;
-        let h = vol.ny as u32;
-        let plane = vol.nx * vol.ny;
-        let slice = &vol.voxels[z * plane..(z + 1) * plane];
-
-        // Lung window WC -600, WW 1500 -> RGBA8
-        let mut rgba = Vec::with_capacity(plane * 4);
         let low = -600.0 - 750.0;
         let inv_ww = 1.0 / 1500.0;
-        for &hu in slice {
-            let g = (((hu as f32 - low) * inv_ww).clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba.extend_from_slice(&[g, g, g, 255]);
-        }
+        let (w, h, rgba) = match axis {
+            0 => {
+                let w = vol.nx as u32;
+                let h = vol.ny as u32;
+                let plane = vol.nx * vol.ny;
+                let slice = &vol.voxels[idx * plane..(idx + 1) * plane];
+                let mut out = Vec::with_capacity(plane * 4);
+                for &hu in slice {
+                    let g = (((hu as f32 - low) * inv_ww).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    out.extend_from_slice(&[g, g, g, 255]);
+                }
+                (w, h, out)
+            }
+            1 => {
+                let w = vol.nx as u32;
+                let h = vol.nz as u32;
+                let plane = vol.nx * vol.ny;
+                let mut out = Vec::with_capacity((w * h * 4) as usize);
+                for row in 0..vol.nz {
+                    let z = vol.nz - 1 - row; // S -> I top-to-bottom
+                    let row_off = z * plane + idx * vol.nx;
+                    for x in 0..vol.nx {
+                        let hu = vol.voxels[row_off + x];
+                        let g = (((hu as f32 - low) * inv_ww).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        out.extend_from_slice(&[g, g, g, 255]);
+                    }
+                }
+                (w, h, out)
+            }
+            _ => {
+                let w = vol.ny as u32;
+                let h = vol.nz as u32;
+                let plane = vol.nx * vol.ny;
+                let mut out = Vec::with_capacity((w * h * 4) as usize);
+                for row in 0..vol.nz {
+                    let z = vol.nz - 1 - row;
+                    let z_off = z * plane;
+                    for y in 0..vol.ny {
+                        let hu = vol.voxels[z_off + y * vol.nx + idx];
+                        let g = (((hu as f32 - low) * inv_ww).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        out.extend_from_slice(&[g, g, g, 255]);
+                    }
+                }
+                (w, h, out)
+            }
+        };
 
         let size = wgpu::Extent3d {
             width: w,
@@ -534,7 +630,7 @@ impl MedicalMeshPipeline {
             depth_or_array_layers: 1,
         };
         let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("quickdicom_axial_slice_tex"),
+            label: Some("quickdicom_3axis_slice_tex"),
             size,
             mip_level_count: 1,
             sample_count: 1,
@@ -555,7 +651,7 @@ impl MedicalMeshPipeline {
         );
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("quickdicom_axial_slice_bg"),
+            label: Some("quickdicom_3axis_slice_bg"),
             layout: &self.slice_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -570,7 +666,7 @@ impl MedicalMeshPipeline {
         });
         self.slice_tex = Some(tex);
         self.slice_bg = Some(bg);
-        self.uploaded_slice_key = (vol_key, z);
+        self.uploaded_slice_key = (vol_key, axis, idx);
     }
 
     pub fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
@@ -666,7 +762,7 @@ impl MedicalMeshPipeline {
         let right = forward.cross(glam::Vec3::Y).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
 
-        let opacities = params.layers.effective_opacities();
+        let opacities = params.effective_layer_opacities();
         self.last_mode = params.visual_mode;
         self.last_opacities = opacities;
         self.last_show_slice = params.show_slice_planes;
@@ -675,7 +771,13 @@ impl MedicalMeshPipeline {
             Some([x, y, z]) => (x, y, z, 1.0),
             None => (0.0, 0.0, 0.0, 0.0),
         };
-        let slice_y = (params.slice_norm[2].clamp(0.0, 1.0) * 2.0 - 1.0) * self.world_half[1];
+        let slice_axis = params.slice_axis.min(2);
+        let slice_coord_world = match slice_axis {
+            0 => (params.slice_norm[2].clamp(0.0, 1.0) * 2.0 - 1.0) * self.world_half[1],
+            1 => (1.0 - params.slice_norm[1].clamp(0.0, 1.0) * 2.0) * self.world_half[2],
+            _ => (params.slice_norm[0].clamp(0.0, 1.0) * 2.0 - 1.0) * self.world_half[0],
+        };
+        let cut_plane = params.active_cut_plane(self.world_half);
 
         for i in 0..6 {
             let u = MeshUniforms {
@@ -686,12 +788,18 @@ impl MedicalMeshPipeline {
                 cam_forward: [forward.x, forward.y, forward.z, f_active],
                 focus_and_op: [fx, fy, fz, opacities[i]],
                 layer_and_slice: [
-                    (i + 1) as f32,
-                    slice_y,
                     self.world_half[0],
+                    self.world_half[1],
                     self.world_half[2],
+                    slice_coord_world,
                 ],
-                palette_info: [params.palette.as_f32(), 0.0, 0.0, 0.0],
+                palette_info: [
+                    params.palette.as_f32(),
+                    params.breath_phase.clamp(0.0, 1.0),
+                    params.anim_time,
+                    slice_axis as f32,
+                ],
+                cut_plane,
             };
             queue.write_buffer(&self.layer_uniform_bufs[i], 0, bytemuck::bytes_of(&u));
         }
@@ -791,7 +899,7 @@ impl MedicalMeshPipeline {
                 draw_layer(&mut rpass, &self.glass_pipeline, AnatomyLayer::Lung);
             }
             VolumeVisualMode::Nebula => {
-                // Luminous additive holographic glow
+                // Luminous additive holographic glow + starlight point-cloud particles & scan wave
                 for layer in [
                     AnatomyLayer::Bone,
                     AnatomyLayer::Heart,
@@ -801,6 +909,35 @@ impl MedicalMeshPipeline {
                     AnatomyLayer::Nodules,
                 ] {
                     draw_layer(&mut rpass, &self.nebula_pipeline, layer);
+                }
+                if self.last_show_slice
+                    && let Some(ref sbg) = self.slice_bg
+                {
+                    rpass.set_pipeline(&self.slice_pipeline);
+                    rpass.set_bind_group(0, &self.layer_uniform_bgs[0], &[]);
+                    rpass.set_bind_group(1, sbg, &[]);
+                    rpass.draw(0..6, 0..1);
+                }
+                for layer in [
+                    AnatomyLayer::Bone,
+                    AnatomyLayer::Heart,
+                    AnatomyLayer::Lung,
+                    AnatomyLayer::Airways,
+                    AnatomyLayer::Vessels,
+                    AnatomyLayer::Nodules,
+                ] {
+                    let idx = layer.index();
+                    if self.last_opacities[idx] <= 0.005 {
+                        continue;
+                    }
+                    if let Some(ref gpu) = self.layer_meshes[idx]
+                        && gpu.particle_count > 0
+                    {
+                        rpass.set_pipeline(&self.nebula_points_pipeline);
+                        rpass.set_bind_group(0, &self.layer_uniform_bgs[idx], &[]);
+                        rpass.set_vertex_buffer(0, gpu.pbuf.slice(..));
+                        rpass.draw(0..6, 0..gpu.particle_count);
+                    }
                 }
             }
         }
@@ -871,10 +1008,23 @@ fn upload_layer_mesh(device: &wgpu::Device, mesh: &AnatomyLayerMesh) -> Option<G
         bytemuck::cast_slice(&mesh.indices),
         wgpu::BufferUsages::INDEX,
     );
+    // Uniformly sample up to 16,000 starlight particles per layer for Nebula particle cloud
+    let max_particles = if mesh.layer == 1 { 22_000usize } else { 14_000usize };
+    let stride = (verts.len() / max_particles).max(1);
+    let particles: Vec<AnatomyGpuVertex> = verts.iter().step_by(stride).copied().collect();
+    let particle_count = particles.len() as u32;
+    let pbuf = create_init_buffer(
+        device,
+        &format!("quickdicom_mesh_pbuf_{}", mesh.layer),
+        bytemuck::cast_slice(&particles),
+        wgpu::BufferUsages::VERTEX,
+    );
     Some(GpuLayerBuffers {
         vbuf,
         ibuf,
         index_count: mesh.indices.len() as u32,
+        pbuf,
+        particle_count,
     })
 }
 
@@ -935,7 +1085,14 @@ pub fn render_anatomy_meshes_offscreen(
     pipeline.ensure_meshes(&device, meshes, 1);
     pipeline.ensure_targets(&device, w, h);
     if params.show_slice_planes {
-        pipeline.ensure_slice_texture(&device, &queue, vol, 1, params.slice_norm[2]);
+        pipeline.ensure_slice_texture(
+            &device,
+            &queue,
+            vol,
+            1,
+            params.slice_axis,
+            params.slice_norm,
+        );
     }
     pipeline.update_params(&queue, params, w as f32 / h as f32);
 

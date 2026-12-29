@@ -15,10 +15,12 @@ struct MeshUniforms {
     cam_forward: vec4<f32>,
     // xyz = selected nodule world pos, w = layer_opacity
     focus_and_op: vec4<f32>,
-    // x = layer_id (1..6), y = slice_y_world, z = world_half_x, w = world_half_z
+    // xyz = world_half (x, y, z), w = active slice coordinate along slice_axis
     layer_and_slice: vec4<f32>,
-    // x = palette (0 = ClinicalCoral, 1 = EmeraldMicro, 2 = ClassicCyan)
+    // x = palette (0..2), y = breath_phase (0..1), z = anim_time (sec), w = slice_axis (0=Ax, 1=Cor, 2=Sag)
     palette_info: vec4<f32>,
+    // Arbitrary slice-clip plane: dot(cut_plane.xyz, world_pos) + cut_plane.w > 0 -> discard
+    cut_plane: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -108,11 +110,31 @@ fn explode_offset(layer_id: i32, side_sign: f32, explode: f32) -> vec3<f32> {
     return vec3<f32>(0.0);
 }
 
+fn breath_offset(pos: vec3<f32>, layer_id: i32, breath: f32) -> vec3<f32> {
+    if (breath <= 0.0001) {
+        return vec3<f32>(0.0);
+    }
+    var weight = 0.0;
+    if (layer_id == 1 || layer_id == 2 || layer_id == 6) {
+        weight = 1.0;
+    } else if (layer_id == 3) {
+        weight = 0.65;
+    } else if (layer_id == 4) {
+        weight = 0.35;
+    }
+    if (weight <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let q = clamp((0.45 - pos.y) / 0.90, 0.0, 1.0);
+    return breath * weight * vec3<f32>(pos.x * 0.036, -q * q * 0.044, pos.z * 0.052);
+}
+
 @vertex
 fn vs_mesh(in: MeshIn) -> MeshOut {
     let lid = i32(round(in.tag.x));
-    let off = explode_offset(lid, in.tag.y, u.cam_right.w);
-    let wp = in.pos + off;
+    let b_off = breath_offset(in.pos, lid, u.palette_info.y);
+    let e_off = explode_offset(lid, in.tag.y, u.cam_right.w);
+    let wp = in.pos + b_off + e_off;
     var out: MeshOut;
     out.clip_pos = u.view_proj * vec4<f32>(wp, 1.0);
     out.world_pos = wp;
@@ -132,6 +154,11 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_mesh(in: MeshOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    if (abs(u.cut_plane.x) + abs(u.cut_plane.y) + abs(u.cut_plane.z) > 0.001) {
+        if (dot(u.cut_plane.xyz, in.world_pos) + u.cut_plane.w > 0.002) {
+            discard;
+        }
+    }
     let clip_d = u.cam_up.w;
     if (clip_d > 0.005) {
         let proj = dot(in.world_pos, -u.cam_forward.xyz);
@@ -213,9 +240,12 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) is_front: bool) -> @location(0) v
             base_fill = 0.58;
         }
         let fres = pow(1.0 - ndotv, power);
-        let glow = (base_fill + fres * 0.62) * (0.58 + 0.42 * depth_rel);
-        let alpha = clamp(glow * layer_op, 0.0, 0.92);
-        return vec4<f32>(col * (0.74 + 0.46 * fres), alpha);
+        let wave_y = 0.42 * sin(u.palette_info.z * 1.15);
+        let dy = in.world_pos.y - wave_y;
+        let scan = exp(-dy * dy * 42.0);
+        let glow = (base_fill * 0.45 + fres * 0.24 + scan * 0.08) * (0.58 + 0.42 * depth_rel);
+        let alpha = clamp(glow * layer_op, 0.0, select(0.36, 0.85, lid == 6));
+        return vec4<f32>((col + vec3<f32>(0.14, 0.72, 0.88) * scan * 0.28) * (0.62 + 0.32 * fres), alpha);
     }
 
     // ── MODE 1: REALISTIC (Anatomical Studio PBR) ────────────────────────────
@@ -356,7 +386,93 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) is_front: bool) -> @location(0) v
     }
 }
 
-// ── Synchronized 3D Axial CT Slice Plane ("切面联动") ────────────────────────
+// ── Nebula Starlight Point-Cloud Particle Pass (Additive Billboards) ─────────
+
+struct ParticleOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) world_pos: vec3<f32>,
+    @location(2) ndotv: f32,
+    @location(3) seed: f32,
+    @location(4) layer_id: f32,
+};
+
+@vertex
+fn vs_nebula_point(@builtin(vertex_index) vidx: u32, in: MeshIn) -> ParticleOut {
+    var quad = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0,  1.0),
+    );
+    let q = quad[vidx];
+    let lid = i32(round(in.tag.x));
+    let b_off = breath_offset(in.pos, lid, u.palette_info.y);
+    let e_off = explode_offset(lid, in.tag.y, u.cam_right.w);
+    let seed = fract(sin(dot(in.pos, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
+    let jitter = normalize(in.normal) * ((seed - 0.5) * select(0.004, 0.012, lid == 1));
+    let center = in.pos + b_off + e_off + jitter;
+
+    let size = (0.0018 + 0.0020 * seed) * select(1.0, 1.45, lid == 6);
+    let wp = center + (u.cam_right.xyz * q.x + u.cam_up.xyz * q.y) * size;
+
+    let V = normalize(u.cam_pos.xyz - center);
+    let ndotv = abs(dot(normalize(in.normal), V));
+
+    var out: ParticleOut;
+    out.clip_pos = u.view_proj * vec4<f32>(wp, 1.0);
+    out.uv = q;
+    out.world_pos = center;
+    out.ndotv = ndotv;
+    out.seed = seed;
+    out.layer_id = in.tag.x;
+    return out;
+}
+
+@fragment
+fn fs_nebula_point(in: ParticleOut) -> @location(0) vec4<f32> {
+    let r = length(in.uv);
+    if (r > 1.0) {
+        discard;
+    }
+    if (abs(u.cut_plane.x) + abs(u.cut_plane.y) + abs(u.cut_plane.z) > 0.001) {
+        if (dot(u.cut_plane.xyz, in.world_pos) + u.cut_plane.w > 0.002) {
+            discard;
+        }
+    }
+    let layer_op = u.focus_and_op.w;
+    if (layer_op <= 0.005) {
+        discard;
+    }
+    let lid = i32(round(in.layer_id));
+    let t = u.palette_info.z;
+    let wave_y = 0.44 * sin(t * 1.15);
+    let dy = in.world_pos.y - wave_y;
+    let scan = exp(-dy * dy * 48.0);
+    let shimmer = 0.84 + 0.16 * sin(4.2 * t + in.seed * 37.0);
+    let rim = 1.0 - clamp(in.ndotv, 0.0, 1.0);
+
+    var col = mix(vec3<f32>(0.10, 0.56, 0.96), vec3<f32>(0.16, 0.96, 0.92), in.seed);
+    if (lid == 2) {
+        col = mix(vec3<f32>(0.96, 0.34, 0.50), vec3<f32>(0.24, 0.92, 0.88), u.palette_info.x * 0.5);
+    } else if (lid == 3) {
+        col = vec3<f32>(0.86, 0.94, 0.98);
+    } else if (lid == 4) {
+        col = vec3<f32>(0.84, 0.38, 0.72);
+    } else if (lid == 5) {
+        col = vec3<f32>(0.42, 0.56, 0.74);
+    } else if (lid == 6) {
+        col = vec3<f32>(0.16, 1.00, 0.72);
+    }
+    let base_gain = select(0.11, select(0.24, 0.55, lid == 6), lid == 1 || lid == 6);
+    let light = layer_op * base_gain * (0.14 + 0.32 * in.seed + 0.48 * rim + scan * 0.85) * shimmer;
+    let a = clamp((1.0 - r * r) * light, 0.0, 0.72);
+    return vec4<f32>(col + vec3<f32>(0.18, 0.84, 0.96) * scan * 0.26, a);
+}
+
+// ── Synchronized 3-Axis CT Slice Plane ("切面联动": Axial / Coronal / Sagittal) ──
 
 @group(1) @binding(0)
 var slice_tex: texture_2d<f32>;
@@ -380,10 +496,20 @@ fn vs_slice(@builtin(vertex_index) idx: u32) -> SliceOut {
         vec2<f32>(-1.0,  1.0),
     );
     let c = corners[idx];
-    let y = u.layer_and_slice.y;
-    let hx = u.layer_and_slice.z;
-    let hz = u.layer_and_slice.w;
-    let wp = vec3<f32>(c.x * hx, y, -c.y * hz);
+    let hx = u.layer_and_slice.x;
+    let hy = u.layer_and_slice.y;
+    let hz = u.layer_and_slice.z;
+    let pos_w = u.layer_and_slice.w;
+    let axis = u.palette_info.w;
+
+    var wp = vec3<f32>(c.x * hx, pos_w, -c.y * hz); // 0 = Axial
+    if (axis > 1.5) {
+        // 2 = Sagittal (fixed X = pos_w, u = A->P = -Z, v = S->I = -Y)
+        wp = vec3<f32>(pos_w, -c.y * hy, -c.x * hz);
+    } else if (axis > 0.5) {
+        // 1 = Coronal (fixed Z = pos_w, u = R->L = +X, v = S->I = -Y)
+        wp = vec3<f32>(c.x * hx, -c.y * hy, pos_w);
+    }
     var out: SliceOut;
     out.clip_pos = u.view_proj * vec4<f32>(wp, 1.0);
     out.uv = c * 0.5 + vec2<f32>(0.5);

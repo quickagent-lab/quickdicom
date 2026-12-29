@@ -161,13 +161,67 @@ pub struct VolumeRenderParams {
     pub layers: LayerControls,
     pub explode_factor: f32,
     pub show_slice_planes: bool,
+    /// Active 3D CT slice orientation (`0 = Axial`, `1 = Coronal`, `2 = Sagittal`).
+    pub slice_axis: u8,
+    /// When `true` and `show_slice_planes` is enabled, clips away the half of the 3D thorax
+    /// facing the camera along `slice_axis` ("剖开").
+    pub slice_clip: bool,
     pub slice_norm: [f32; 3],
+    /// Smooth breathing phase (`0.0..=1.0`, driven by `0.5 - 0.5*cos(t * 1.42)` when enabled).
+    pub breath_phase: f32,
+    /// Continuous animation clock (seconds) driving Nebula vertical scanning wave & starlight shimmer.
+    pub anim_time: f32,
+    /// Optional solo anatomical layer (`Some(0..6)`); hides other layers and renders this layer opaque.
+    pub solo_layer: Option<usize>,
     pub focus_world: Option<[f32; 3]>,
     pub clip_depth: f32,
     pub refined: bool,
     pub wl_shift: f32,
     pub ww_scale: f32,
     pub opacity_boost: f32,
+}
+
+impl VolumeRenderParams {
+    /// Compute the active arbitrary clipping plane equation `dot(n, p) + d > 0 -> discard`
+    /// shared identically between WGSL fragment clipping and CPU 3D surface ray-picking.
+    pub fn active_cut_plane(&self, world_half: [f32; 3]) -> [f32; 4] {
+        if !self.show_slice_planes || !self.slice_clip {
+            return [0.0; 4];
+        }
+        let eye = self.camera.eye();
+        match self.slice_axis {
+            // Axial (world Y = slice_norm[2])
+            0 => {
+                let y = (self.slice_norm[2].clamp(0.0, 1.0) * 2.0 - 1.0) * world_half[1];
+                let k = if eye.y >= y { 1.0 } else { -1.0 };
+                [0.0, k, 0.0, -k * y]
+            }
+            // Coronal (world Z = 1 - slice_norm[1])
+            1 => {
+                let z = (1.0 - self.slice_norm[1].clamp(0.0, 1.0) * 2.0) * world_half[2];
+                let k = if eye.z >= z { 1.0 } else { -1.0 };
+                [0.0, 0.0, k, -k * z]
+            }
+            // Sagittal (world X = slice_norm[0])
+            _ => {
+                let x = (self.slice_norm[0].clamp(0.0, 1.0) * 2.0 - 1.0) * world_half[0];
+                let k = if eye.x >= x { 1.0 } else { -1.0 };
+                [k, 0.0, 0.0, -k * x]
+            }
+        }
+    }
+
+    /// Effective per-layer opacities taking `solo_layer` into account.
+    pub fn effective_layer_opacities(&self) -> [f32; 6] {
+        if let Some(solo) = self.solo_layer
+            && solo < 6
+        {
+            let mut out = [0.0f32; 6];
+            out[solo] = 1.0;
+            return out;
+        }
+        self.layers.effective_opacities()
+    }
 }
 
 impl Default for VolumeRenderParams {
@@ -186,7 +240,12 @@ impl Default for VolumeRenderParams {
             layers: LayerControls::default(),
             explode_factor: 0.0,
             show_slice_planes: false,
+            slice_axis: 0,
+            slice_clip: false,
             slice_norm: [0.5, 0.5, 0.5],
+            breath_phase: 0.0,
+            anim_time: 0.0,
+            solo_layer: None,
             focus_world: None,
             clip_depth: 0.0,
             refined: true,

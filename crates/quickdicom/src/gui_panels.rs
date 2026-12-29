@@ -30,6 +30,8 @@ pub fn view_right_inspector_drawer<'a>(
     selected_nodule: Option<usize>,
     nodule_zoom: Option<&'a image::Handle>,
     layers: LayerControls,
+    solo_layer: Option<usize>,
+    sidecar_model_summary: &'a str,
     palette: AnatomyColorPalette,
     volume_dims_label: &'a str,
     ai_state: MiniAiUiState<'a>,
@@ -90,7 +92,9 @@ pub fn view_right_inspector_drawer<'a>(
             palette,
             volume_dims_label,
         ),
-        InspectorTab::Layers => view_layers_tab(layers, palette),
+        InspectorTab::Layers => {
+            view_layers_tab(layers, solo_layer, sidecar_model_summary, palette)
+        }
         InspectorTab::Assistant => view_ai_drawer_body(ai_state),
     };
 
@@ -287,6 +291,8 @@ fn view_findings_tab<'a>(
 
 fn view_layers_tab<'a>(
     layers: LayerControls,
+    solo_layer: Option<usize>,
+    sidecar_model_summary: &'a str,
     palette: AnatomyColorPalette,
 ) -> Element<'a, Msg> {
     let swatches = palette.layer_swatches();
@@ -350,6 +356,7 @@ fn view_layers_tab<'a>(
         let dot_col = Color::from_rgb8(r, g, b);
         let vis = layers.visible[i];
         let op = layers.opacity[i];
+        let is_solo = solo_layer == Some(i);
 
         let swatch = container(space().width(10).height(10)).style(move |_| container::Style {
             background: Some(Background::Color(dot_col)),
@@ -359,6 +366,43 @@ fn view_layers_tab<'a>(
             },
             ..Default::default()
         });
+
+        let solo_btn = button(
+            row![
+                swatch,
+                text(if is_solo {
+                    format!("{} · 独显中", layer.label_cn())
+                } else {
+                    layer.label_cn().to_string()
+                })
+                .size(12)
+                .color(if is_solo {
+                    EMERALD_SOFT
+                } else if vis {
+                    FG_PRIMARY
+                } else {
+                    FG_MUTED
+                }),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        )
+        .padding([2, 5])
+        .style(move |_, _| button::Style {
+            background: Some(Background::Color(if is_solo {
+                Color::from_rgba8(16, 185, 129, 0.16)
+            } else {
+                Color::TRANSPARENT
+            })),
+            text_color: FG_PRIMARY,
+            border: Border {
+                radius: 5.0.into(),
+                width: if is_solo { 1.0 } else { 0.0 },
+                color: Color::from_rgba8(16, 185, 129, 0.48),
+            },
+            ..Default::default()
+        })
+        .on_press(Msg::ToggleSoloLayer(i));
 
         let toggle_btn = button(
             text(if vis { "显示" } else { "隐藏" })
@@ -389,17 +433,14 @@ fn view_layers_tab<'a>(
         let card = container(
             column![
                 row![
-                    swatch,
-                    text(layer.label_cn())
-                        .size(12)
-                        .color(if vis { FG_PRIMARY } else { FG_MUTED }),
+                    solo_btn,
                     space::horizontal(),
                     text(format!("{:.0}%", op * 100.0))
                         .size(10.8)
                         .color(FG_MUTED),
                     toggle_btn,
                 ]
-                .spacing(7)
+                .spacing(6)
                 .align_y(Alignment::Center)
                 .width(Length::Fill),
                 slider(0.0_f32..=1.0_f32, op, move |v| Msg::SetLayerOpacity(i, v))
@@ -410,12 +451,16 @@ fn view_layers_tab<'a>(
         )
         .padding([8, 10])
         .width(Length::Fill)
-        .style(|_| container::Style {
+        .style(move |_| container::Style {
             background: Some(Background::Color(BG_CARD)),
             border: Border {
                 radius: 9.0.into(),
                 width: 1.0,
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.06),
+                color: if is_solo {
+                    Color::from_rgba8(16, 185, 129, 0.55)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+                },
             },
             ..Default::default()
         });
@@ -424,9 +469,50 @@ fn view_layers_tab<'a>(
     }
 
     layer_cards = layer_cards.push(
+        container(
+            column![
+                text("外部 AI 分割 / TotalSegmentator").size(11.2).color(FG_PRIMARY),
+                text(sidecar_model_summary).size(10.0).color(FG_MUTED),
+                button(
+                    text("导入 .nii / .nii.gz 精细分割掩码")
+                        .size(11.0)
+                        .color(EMERALD_SOFT)
+                        .width(Length::Fill)
+                        .align_x(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([6, 8])
+                .style(|_, _| button::Style {
+                    background: Some(Background::Color(Color::from_rgba8(16, 185, 129, 0.14))),
+                    text_color: EMERALD_SOFT,
+                    border: Border {
+                        radius: 7.0.into(),
+                        width: 1.0,
+                        color: Color::from_rgba8(16, 185, 129, 0.42),
+                    },
+                    ..Default::default()
+                })
+                .on_press(Msg::PickNiftiMask),
+            ]
+            .spacing(5),
+        )
+        .padding(9)
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(BG_CARD)),
+            border: Border {
+                radius: 9.0.into(),
+                width: 1.0,
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
+            },
+            ..Default::default()
+        }),
+    );
+
+    layer_cards = layer_cards.push(
         button(
-            text("恢复全部默认透明度与装配位置")
-                .size(11.5)
+            text("恢复全部默认透明度与装配位置（取消独显）")
+                .size(11.2)
                 .color(FG_PRIMARY)
                 .width(Length::Fill)
                 .align_x(Alignment::Center),
@@ -480,20 +566,28 @@ pub fn view_nodule_closeup_card<'a>(
     };
 
     let thumb: Element<'a, Msg> = if let Some(h) = zoom_handle {
-        container(
-            image(h.clone())
-                .width(Length::Fixed(78.0))
-                .height(Length::Fixed(78.0))
-                .content_fit(iced::ContentFit::Cover),
+        button(
+            container(
+                image(h.clone())
+                    .width(Length::Fixed(78.0))
+                    .height(Length::Fixed(78.0))
+                    .content_fit(iced::ContentFit::Cover),
+            )
+            .style(move |_| container::Style {
+                border: Border {
+                    radius: 7.0.into(),
+                    width: 1.2,
+                    color: Color::from_rgba8(pr, pg, pb, 0.65),
+                },
+                ..Default::default()
+            }),
         )
-        .style(move |_| container::Style {
-            border: Border {
-                radius: 7.0.into(),
-                width: 1.2,
-                color: Color::from_rgba8(pr, pg, pb, 0.65),
-            },
+        .padding(0)
+        .style(|_, _| button::Style {
+            background: None,
             ..Default::default()
         })
+        .on_press(Msg::RefocusSelectedNodule)
         .into()
     } else {
         container(space().width(78).height(78)).into()
