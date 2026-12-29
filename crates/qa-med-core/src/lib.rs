@@ -12,6 +12,7 @@
 //! - Loopback Axum HTTP routes shared live between desktop UI and AI tools (`routes`)
 
 pub mod anatomy;
+pub mod anatomy_mesh;
 pub mod dicom_io;
 pub mod isosurface;
 pub mod measure;
@@ -26,6 +27,7 @@ pub use anatomy::{
     AnatomyAnalysis, AnatomyLayer, DetectedNodule, LayerControls, analyze_thorax_anatomy,
     render_nodule_zoom_rgba,
 };
+pub use anatomy_mesh::{AnatomyLayerMesh, AnatomyMeshSet, extract_anatomy_meshes};
 pub use isosurface::{
     IsosurfaceOptions, IsosurfacePreset, IsosurfaceStats, build_quick3d_scene,
     export_mesh_stl_binary, export_volume_mesh, extract_isosurface,

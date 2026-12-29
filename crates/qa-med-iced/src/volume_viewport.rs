@@ -15,9 +15,10 @@ use iced::widget::stack;
 use iced::{Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme};
 use qa_3d_core::{Camera3D, StandardView};
 use qa_3d_iced::{CubeLabels, OrientationCube, ProgressiveRefineState, ViewportDragKind};
-use qa_med_core::anatomy::DetectedNodule;
+use qa_med_core::anatomy::{DetectedNodule, analyze_thorax_anatomy};
+use qa_med_core::anatomy_mesh::{AnatomyMeshSet, extract_anatomy_meshes};
 use qa_med_core::volume3d::Volume3d;
-use qa_med_renderer::{MedicalVolumePipeline, VolumeRenderParams, layout_nodule_callouts};
+use qa_med_renderer::{MedicalMeshPipeline, VolumeRenderParams, layout_nodule_callouts};
 
 /// Interactive events emitted by the reusable 3D medical volume viewport.
 #[derive(Debug, Clone)]
@@ -29,18 +30,26 @@ pub enum VolumeViewportEvent {
     SelectNodule(usize),
 }
 
-pub struct MedicalVolumeGpuPipeline(MedicalVolumePipeline);
+pub struct MedicalVolumeGpuPipeline {
+    mesh_pipeline: MedicalMeshPipeline,
+    cached_key: u64,
+    cached_meshes: Option<Arc<AnatomyMeshSet>>,
+}
 
 impl Pipeline for MedicalVolumeGpuPipeline {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        Self(MedicalVolumePipeline::new(device, queue, format))
+        Self {
+            mesh_pipeline: MedicalMeshPipeline::new(device, queue, format),
+            cached_key: 0,
+            cached_meshes: None,
+        }
     }
 }
 
 #[derive(Debug)]
 pub struct MedicalVolumePrimitive {
     volume: Arc<Volume3d>,
-    labels: Option<Arc<Vec<u8>>>,
+    meshes: Option<Arc<AnatomyMeshSet>>,
     volume_key: u64,
     params: VolumeRenderParams,
 }
@@ -54,17 +63,40 @@ impl Primitive for MedicalVolumePrimitive {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         bounds: &Rectangle,
-        _viewport: &Viewport,
+        viewport: &Viewport,
     ) {
+        let scale = viewport.scale_factor().max(1.0);
+        let phys_w = (bounds.width * scale).round().max(16.0) as u32;
+        let phys_h = (bounds.height * scale).round().max(16.0) as u32;
         let aspect = (bounds.width / bounds.height.max(1.0)).max(0.1);
-        pipeline.0.ensure_volume_with_labels(
-            device,
-            queue,
-            &self.volume,
-            self.labels.as_deref().map(|v| v.as_slice()),
-            self.volume_key,
-        );
-        pipeline.0.update_params(queue, &self.params, aspect);
+
+        if let Some(ref m) = self.meshes {
+            pipeline.mesh_pipeline.ensure_meshes(device, m, self.volume_key);
+        } else {
+            if pipeline.cached_key != self.volume_key || pipeline.cached_meshes.is_none() {
+                let analysis = analyze_thorax_anatomy(&self.volume);
+                let built = Arc::new(extract_anatomy_meshes(&self.volume, &analysis));
+                pipeline.cached_meshes = Some(built);
+                pipeline.cached_key = self.volume_key;
+            }
+            if let Some(ref m) = pipeline.cached_meshes {
+                pipeline.mesh_pipeline.ensure_meshes(device, m, self.volume_key);
+            }
+        }
+
+        pipeline.mesh_pipeline.ensure_targets(device, phys_w, phys_h);
+        if self.params.show_slice_planes {
+            pipeline.mesh_pipeline.ensure_slice_texture(
+                device,
+                queue,
+                &self.volume,
+                self.volume_key,
+                self.params.slice_norm[2],
+            );
+        }
+        pipeline
+            .mesh_pipeline
+            .update_params(queue, &self.params, aspect);
     }
 
     fn render(
@@ -74,7 +106,7 @@ impl Primitive for MedicalVolumePrimitive {
         target: &wgpu::TextureView,
         clip_bounds: &Rectangle<u32>,
     ) {
-        pipeline.0.render(
+        pipeline.mesh_pipeline.render_to_target(
             encoder,
             target,
             clip_bounds.x,
@@ -87,7 +119,7 @@ impl Primitive for MedicalVolumePrimitive {
 
 struct MedicalVolumeShaderProgram<M> {
     volume: Arc<Volume3d>,
-    labels: Option<Arc<Vec<u8>>>,
+    meshes: Option<Arc<AnatomyMeshSet>>,
     volume_key: u64,
     params: VolumeRenderParams,
     signature: u64,
@@ -132,7 +164,7 @@ impl<M: 'static> shader::Program<M> for MedicalVolumeShaderProgram<M> {
         params.refined = state.should_refine(self.signature);
         MedicalVolumePrimitive {
             volume: Arc::clone(&self.volume),
-            labels: self.labels.as_ref().map(Arc::clone),
+            meshes: self.meshes.as_ref().map(Arc::clone),
             volume_key: self.volume_key,
             params,
         }
@@ -368,10 +400,10 @@ where
     }
 }
 
-/// Configuration wrapper for embedding a real-time WGPU 3D DICOM volume viewport in any Iced app.
+/// Configuration wrapper for embedding a real-time WGPU 4x MSAA 3D DICOM viewport in any Iced app.
 pub struct VolumeViewportWidget {
     pub volume: Arc<Volume3d>,
-    pub labels: Option<Arc<Vec<u8>>>,
+    pub meshes: Option<Arc<AnatomyMeshSet>>,
     pub nodules: Arc<Vec<DetectedNodule>>,
     pub selected_nodule: Option<usize>,
     pub show_callouts: bool,
@@ -380,7 +412,7 @@ pub struct VolumeViewportWidget {
     pub signature: u64,
 }
 
-/// Render a real-time WGPU 3D medical volume viewport layered with interactive 3D Nodule Callouts
+/// Render a real-time WGPU 4x MSAA 3D medical mesh viewport layered with interactive 3D Nodule Callouts
 /// and the shared `qa-3d-iced` Anatomical Orientation Cube (`A / P / L / R / S / I`).
 pub fn volume_3d_view<'a, M: 'static>(
     cfg: VolumeViewportWidget,
@@ -390,7 +422,7 @@ pub fn volume_3d_view<'a, M: 'static>(
     let explode_factor = cfg.params.explode_factor;
     let shader_layer = iced::widget::shader(MedicalVolumeShaderProgram {
         volume: cfg.volume,
-        labels: cfg.labels,
+        meshes: cfg.meshes,
         volume_key: cfg.volume_key,
         params: cfg.params,
         signature: cfg.signature,

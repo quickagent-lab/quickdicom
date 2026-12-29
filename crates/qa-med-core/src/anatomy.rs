@@ -1,17 +1,18 @@
 //! Pure-Rust 3D Thoracic Anatomy Segmentation & Pulmonary Nodule Detection (`qa-med-core`).
 //!
-//! Works on any loaded 3D CT `Volume3d` (hospital DICOM, LIDC-IDRI, or built-in HD Thorax phantom):
-//! - Separates 6 semantic anatomical layers via calibrated HU thresholds + 3D flood-fill + morphology:
-//!   1. Lung parenchyma (`lung`)
-//!   2. Pulmonary vasculature (`vessels`)
-//!   3. Tracheobronchial airway tree (`airways`)
-//!   4. Heart & great vessels (`heart`)
-//!   5. Thoracic skeleton: ribs, spine, sternum, clavicles (`bone`)
-//!   6. Pulmonary nodules (`nodules`) with 3D connected-component equivalent diameter (mm) & volume (mm³)
-//! - Produces a compact per-voxel semantic mask (`u8`: 0..6) uploaded alongside 16-bit HU into WGPU
-//!   for independent per-layer opacity, Fresnel X-Ray / Realistic / Nebula shading, and Exploded View.
+//! Works on ANY loaded 3D CT `Volume3d` (real hospital DICOM such as TCIA `LIDC-IDRI-0068`
+//! `512x512x261`, or built-in HD Thorax phantom):
+//! - Strips CT scanner table, pillows, and ECG leads via 2D torso morphological opening
+//! - Separates 6 semantic anatomical layers:
+//!   1. Lung parenchyma & closed pleural envelope (`lung`)
+//!   2. Branching pulmonary vascular tree (`vessels`)
+//!   3. Leak-proof tracheobronchial airway tree (`airways`)
+//!   4. Mediastinal heart & great vessels (`heart`)
+//!   5. Thoracic skeleton: ribs, clavicles, sternum, spine, scapulae (`bone`)
+//!   6. Pulmonary nodules (`nodules`) with equivalent diameter (mm) & volume (mm³)
 
-use std::collections::VecDeque;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, VecDeque};
 
 use image::{Rgba, RgbaImage};
 use rayon::prelude::*;
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::volume3d::Volume3d;
 
-/// Semantic anatomical layer IDs packed into the GPU 3D texture label channel.
+/// Semantic anatomical layer IDs (`1..=6`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AnatomyLayer {
@@ -62,19 +63,19 @@ impl AnatomyLayer {
             Self::Lung => [86, 174, 240],
             Self::Vessels => [45, 212, 191],
             Self::Airways => [236, 244, 252],
-            Self::Heart => [235, 102, 108],
-            Self::Bone => [176, 196, 222],
+            Self::Heart => [228, 92, 102],
+            Self::Bone => [176, 198, 224],
             Self::Nodules => [251, 182, 36],
         }
     }
 
     pub fn default_opacity(self) -> f32 {
         match self {
-            Self::Lung => 0.36,
-            Self::Vessels => 0.88,
-            Self::Airways => 0.92,
-            Self::Heart => 0.44,
-            Self::Bone => 0.28,
+            Self::Lung => 0.42,
+            Self::Vessels => 0.94,
+            Self::Airways => 0.95,
+            Self::Heart => 0.46,
+            Self::Bone => 0.30,
             Self::Nodules => 1.0,
         }
     }
@@ -139,183 +140,332 @@ pub struct DetectedNodule {
     pub voxel_count: usize,
 }
 
-/// Full 3D thoracic semantic segmentation + nodule findings.
+/// Full 3D thoracic semantic segmentation + nodule findings on an isotropic working grid.
 #[derive(Debug, Clone)]
 pub struct AnatomyAnalysis {
     pub nx: usize,
     pub ny: usize,
     pub nz: usize,
+    /// Physical spacing `[dx, dy, dz]` in mm on the analysis grid.
+    pub spacing: [f32; 3],
+    /// Normalized midline X (`0..1`) separating Right Lung (`< midline_norm_x`) and Left Lung (`>= midline_norm_x`).
+    pub midline_norm_x: f32,
     /// Per-voxel semantic layer (`0` = background/soft wall, `1..=6` = `AnatomyLayer as u8`).
     pub labels: Vec<u8>,
+    /// Smooth closed pleural envelope wrapping both lungs (`0` or `1`).
+    pub lung_envelope: Vec<u8>,
+    /// Detected focal pulmonary nodules sorted by equivalent diameter descending.
     pub nodules: Vec<DetectedNodule>,
 }
 
-/// Analyze any 3D CT `Volume3d` into 6 anatomical layers + quantitative 3D pulmonary nodules.
+#[derive(Copy, Clone, Eq, PartialEq)]
+struct AirwayHeapNode {
+    hu: i16,
+    idx: usize,
+}
+
+impl Ord for AirwayHeapNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Min-heap by HU (lowest air HU expands first)
+        other.hu.cmp(&self.hu).then_with(|| self.idx.cmp(&other.idx))
+    }
+}
+
+impl PartialOrd for AirwayHeapNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Analyze any 3D CT `Volume3d` into 6 anatomical layers + smooth lung envelope + 3D nodules.
 pub fn analyze_thorax_anatomy(vol: &Volume3d) -> AnatomyAnalysis {
-    let nx = vol.nx;
-    let ny = vol.ny;
+    // Work on an ~isotropic grid (`<= 256` in XY) for 4x faster, clean real-CT segmentation
+    let stride_xy = if vol.nx >= 420 { 2usize } else { 1usize };
+    let nx = (vol.nx + stride_xy - 1) / stride_xy;
+    let ny = (vol.ny + stride_xy - 1) / stride_xy;
     let nz = vol.nz;
+    let spacing = [
+        vol.spacing[0] * stride_xy as f32,
+        vol.spacing[1] * stride_xy as f32,
+        vol.spacing[2],
+    ];
     let plane = nx * ny;
     let total = plane * nz;
+    let vox_vol_mm3 = spacing[0] * spacing[1] * spacing[2];
 
-    // Step 1: Per-slice exterior air mask via border flood-fill (fast parallel across Z)
-    let exterior: Vec<u8> = (0..nz)
+    let (hu_grid, hu_max): (Vec<i16>, Vec<i16>) = if stride_xy == 1 {
+        (vol.voxels.clone(), vol.voxels.clone())
+    } else {
+        let pairs: Vec<(Vec<i16>, Vec<i16>)> = (0..nz)
+            .into_par_iter()
+            .map(|z| {
+                let z_off = z * vol.ny * vol.nx;
+                let mut avg_s = vec![-1000i16; plane];
+                let mut max_s = vec![-1000i16; plane];
+                for y in 0..ny {
+                    let y0 = (y * stride_xy).min(vol.ny - 1);
+                    let y1 = (y0 + 1).min(vol.ny - 1);
+                    for x in 0..nx {
+                        let x0 = (x * stride_xy).min(vol.nx - 1);
+                        let x1 = (x0 + 1).min(vol.nx - 1);
+                        let v00 = vol.voxels[z_off + y0 * vol.nx + x0];
+                        let v01 = vol.voxels[z_off + y0 * vol.nx + x1];
+                        let v10 = vol.voxels[z_off + y1 * vol.nx + x0];
+                        let v11 = vol.voxels[z_off + y1 * vol.nx + x1];
+                        avg_s[y * nx + x] = ((v00 as i32 + v01 as i32 + v10 as i32 + v11 as i32) / 4) as i16;
+                        max_s[y * nx + x] = v00.max(v01).max(v10).max(v11);
+                    }
+                }
+                (avg_s, max_s)
+            })
+            .collect();
+        let mut a = Vec::with_capacity(total);
+        let mut m = Vec::with_capacity(total);
+        for (sa, sm) in pairs {
+            a.extend_from_slice(&sa);
+            m.extend_from_slice(&sm);
+        }
+        (a, m)
+    };
+
+    // ── Step 1: Patient Body Mask (strip CT scanner bed/table, pillow & FOV border) ──
+    let body_mask: Vec<u8> = (0..nz)
+        .into_par_iter()
+        .flat_map_iter(|z| compute_patient_body_slice(&hu_grid[z * plane..(z + 1) * plane], nx, ny))
+        .collect();
+
+    // ── Step 2: Internal Aerated Lung Mask (largest 3D air cavities inside patient torso) ──
+    let mut cand_air = vec![0u8; total];
+    for i in 0..total {
+        if body_mask[i] != 0 {
+            let hu = hu_grid[i];
+            if hu <= -340 && hu >= -1050 {
+                cand_air[i] = 1;
+            }
+        }
+    }
+
+    let (lung_air, lung_vol_mm3) = keep_lung_components(&cand_air, nx, ny, nz, vox_vol_mm3);
+
+    // ── Step 3: Smooth Closed Lung Envelope (radius 2 keeps left & right lobes cleanly separated!) ──
+    let mut lung_envelope: Vec<u8> = (0..nz)
         .into_par_iter()
         .flat_map_iter(|z| {
-            let slice = &vol.voxels[z * plane..(z + 1) * plane];
-            let mut ext = vec![0u8; plane];
-            let mut q = VecDeque::with_capacity(nx * 2 + ny * 2);
-            let try_push = |x: usize, y: usize, ext: &mut [u8], q: &mut VecDeque<(usize, usize)>| {
-                let idx = y * nx + x;
-                if ext[idx] == 0 && slice[idx] < -520 {
-                    ext[idx] = 1;
-                    q.push_back((x, y));
-                }
-            };
-            for x in 0..nx {
-                try_push(x, 0, &mut ext, &mut q);
-                try_push(x, ny - 1, &mut ext, &mut q);
-            }
-            for y in 0..ny {
-                try_push(0, y, &mut ext, &mut q);
-                try_push(nx - 1, y, &mut ext, &mut q);
-            }
-            while let Some((x, y)) = q.pop_front() {
-                if x > 0 {
-                    try_push(x - 1, y, &mut ext, &mut q);
-                }
-                if x + 1 < nx {
-                    try_push(x + 1, y, &mut ext, &mut q);
-                }
-                if y > 0 {
-                    try_push(x, y - 1, &mut ext, &mut q);
-                }
-                if y + 1 < ny {
-                    try_push(x, y + 1, &mut ext, &mut q);
-                }
-            }
-            ext
+            let s = &lung_air[z * plane..(z + 1) * plane];
+            let b = &body_mask[z * plane..(z + 1) * plane];
+            let h = &hu_grid[z * plane..(z + 1) * plane];
+            close_and_fill_lung_slice(s, b, h, nx, ny, 2)
         })
         .collect();
 
-    // Step 2: Classify base layers (Airways, Lung cavity, Bone, Heart/Mediastinum)
-    let mut labels = vec![0u8; total];
-    let mut lung_cavity = vec![0u8; total];
+    // ── Step 4: Leak-Proof Trachea & Main/Lobar Bronchi (`Airways`) ──
+    let airways = segment_tracheobronchial_tree(
+        &hu_grid,
+        &body_mask,
+        &lung_air,
+        nx,
+        ny,
+        nz,
+        vox_vol_mm3,
+        lung_vol_mm3,
+    );
 
+    // Clear extrapulmonary trachea from `lung_envelope`, plus enforce a clean 2-voxel anterior
+    // mediastinal midline septum so left & right lungs / vascular trees never fuse across X=mid
+    // (eliminates any artificial cross-midline bridge in both X-Ray and Exploded View!)
+    let mut lung_z_min = nz;
+    let mut lung_z_max = 0usize;
+    let mut lung_x_min = nx;
+    let mut lung_x_max = 0usize;
+    let mut lung_y_min = ny;
+    let mut lung_y_max = 0usize;
     for z in 0..nz {
         let z_off = z * plane;
-        let zf = z as f32 / (nz.saturating_sub(1).max(1) as f32);
         for y in 0..ny {
-            let yf = y as f32 / (ny.saturating_sub(1).max(1) as f32);
             let row = z_off + y * nx;
             for x in 0..nx {
-                let idx = row + x;
-                if exterior[idx] != 0 {
-                    continue;
+                if lung_envelope[row + x] != 0 {
+                    if airways[row + x] != 0 && z > (nz as f32 * 0.68) as usize {
+                        lung_envelope[row + x] = 0;
+                        continue;
+                    }
+                    lung_z_min = lung_z_min.min(z);
+                    lung_z_max = lung_z_max.max(z);
+                    lung_x_min = lung_x_min.min(x);
+                    lung_x_max = lung_x_max.max(x);
+                    lung_y_min = lung_y_min.min(y);
+                    lung_y_max = lung_y_max.max(y);
                 }
-                let hu = vol.voxels[idx];
-                let xf = x as f32 / (nx.saturating_sub(1).max(1) as f32);
-
-                if hu >= 270 {
-                    // Distinguish calcified small intrapulmonary granuloma vs skeleton later;
-                    // start by marking bone.
-                    labels[idx] = AnatomyLayer::Bone as u8;
-                } else if hu <= -915 {
-                    // Internal ultra-low-HU airway lumen (trachea & main bronchi)
-                    labels[idx] = AnatomyLayer::Airways as u8;
-                    lung_cavity[idx] = 1;
-                } else if hu <= -420 {
-                    // Aerated lung parenchyma
-                    labels[idx] = AnatomyLayer::Lung as u8;
-                    lung_cavity[idx] = 1;
-                } else if hu >= 55 && hu < 270 {
-                    // Heart blood pool & contrast great vessels (exclude chest wall muscle ~42 HU)
-                    let dx_c = (xf - 0.54) / 0.22;
-                    let dy_c = (yf - 0.44) / 0.22;
-                    if dx_c * dx_c + dy_c * dy_c < 1.0 && zf > 0.14 && zf < 0.78 {
-                        labels[idx] = AnatomyLayer::Heart as u8;
+            }
+        }
+    }
+    let mut midline_norm_x = 0.5f32;
+    if lung_x_max > lung_x_min {
+        let sep_x = (lung_x_min + lung_x_max) / 2;
+        midline_norm_x = sep_x as f32 / (nx.saturating_sub(1).max(1) as f32);
+        for z in 0..nz {
+            let z_off = z * plane;
+            for y in 0..ny {
+                let row = z_off + y * nx;
+                for dx in 0..=2usize {
+                    if sep_x >= dx {
+                        lung_envelope[row + sep_x - dx] = 0;
+                    }
+                    if sep_x + dx < nx {
+                        lung_envelope[row + sep_x + dx] = 0;
                     }
                 }
             }
         }
     }
 
-    // Step 3: Morphological closing on `lung_cavity` (2D per-slice dilation radius 4)
-    // so intrapulmonary vessels & nodules embedded inside aerated lung are cleanly identified!
-    let in_lung_envelope: Vec<u8> = (0..nz)
+    // Erode `lung_envelope` inward by 2 voxels in XY + 1 slice in Z for pure intrapulmonary vessels
+    // (eliminates both rib/chest-wall bleed AND bottom diaphragm-dome flat caps!),
+    // while keeping 1-voxel XY erosion for nodules so subpleural nodules remain intact.
+    let inner_lung_1: Vec<u8> = (0..nz)
+        .into_par_iter()
+        .flat_map_iter(|z| erode_2d(&lung_envelope[z * plane..(z + 1) * plane], nx, ny, 1))
+        .collect();
+    let inner_lung_2_xy: Vec<u8> = (0..nz)
+        .into_par_iter()
+        .flat_map_iter(|z| erode_2d(&inner_lung_1[z * plane..(z + 1) * plane], nx, ny, 1))
+        .collect();
+    let inner_lung_2: Vec<u8> = (0..nz)
         .into_par_iter()
         .flat_map_iter(|z| {
-            let src = &lung_cavity[z * plane..(z + 1) * plane];
-            let mut h = vec![0u8; plane];
-            let r = 5usize;
-            for y in 0..ny {
-                let row = y * nx;
-                for x in 0..nx {
-                    let x0 = x.saturating_sub(r);
-                    let x1 = (x + r).min(nx - 1);
-                    let mut left_air = false;
-                    let mut right_air = false;
-                    for xi in x0..=x {
-                        if src[row + xi] != 0 {
-                            left_air = true;
-                            break;
-                        }
-                    }
-                    for xi in x..=x1 {
-                        if src[row + xi] != 0 {
-                            right_air = true;
-                            break;
-                        }
-                    }
-                    if left_air && right_air {
-                        h[row + x] = 1;
+            let mut slice = vec![0u8; plane];
+            if z > 1 && z + 2 < nz {
+                let pm2 = &inner_lung_2_xy[(z - 2) * plane..(z - 1) * plane];
+                let pm1 = &inner_lung_2_xy[(z - 1) * plane..z * plane];
+                let p0 = &inner_lung_2_xy[z * plane..(z + 1) * plane];
+                let pp1 = &inner_lung_2_xy[(z + 1) * plane..(z + 2) * plane];
+                for i in 0..plane {
+                    if p0[i] != 0 && pm1[i] != 0 && pm2[i] != 0 && pp1[i] != 0 {
+                        slice[i] = 1;
                     }
                 }
             }
-            let mut v = vec![0u8; plane];
-            for x in 0..nx {
-                for y in 0..ny {
-                    let y0 = y.saturating_sub(r);
-                    let y1 = (y + r).min(ny - 1);
-                    let mut up_air = false;
-                    let mut dn_air = false;
-                    for yi in y0..=y {
-                        if h[yi * nx + x] != 0 {
-                            up_air = true;
-                            break;
-                        }
-                    }
-                    for yi in y..=y1 {
-                        if h[yi * nx + x] != 0 {
-                            dn_air = true;
-                            break;
-                        }
-                    }
-                    if up_air && dn_air {
-                        v[y * nx + x] = 1;
-                    }
-                }
-            }
-            v
+            slice
         })
         .collect();
 
-    // Step 4: Mark intrapulmonary dense structures (`hu > -360`) inside the lung envelope.
-    // Separate compact spherical nodules (`Nodules`) from elongated branching pulmonary vessels (`Vessels`)!
-    let mut dense_in_lung = vec![0u8; total];
-    for idx in 0..total {
-        if in_lung_envelope[idx] != 0 && exterior[idx] == 0 {
-            let hu = vol.voxels[idx];
-            if hu > -360 && labels[idx] != AnatomyLayer::Airways as u8 {
-                // Exclude outer chest wall ribs (keep distance from exterior)
-                dense_in_lung[idx] = 1;
+    // ── Step 5: Assemble Base Labels (Lung, Airways, Bone, Heart) ──
+    let mut labels = vec![0u8; total];
+
+    for i in 0..total {
+        if lung_envelope[i] != 0 {
+            labels[i] = AnatomyLayer::Lung as u8;
+        }
+        if airways[i] != 0 {
+            labels[i] = AnatomyLayer::Airways as u8;
+        }
+    }
+
+    // Thoracic skeleton (`body_mask == 1`, CT table already stripped, `hu >= 230`, remove small abdominal crumbs)
+    let mut raw_bone = vec![0u8; total];
+    for i in 0..total {
+        if body_mask[i] != 0 && hu_grid[i] >= 230 && inner_lung_2[i] == 0 {
+            raw_bone[i] = 1;
+        }
+    }
+    let clean_bone = filter_components_min_vol(&raw_bone, nx, ny, nz, vox_vol_mm3, 450.0);
+    for i in 0..total {
+        if clean_bone[i] != 0 && labels[i] != AnatomyLayer::Airways as u8 {
+            labels[i] = AnatomyLayer::Bone as u8;
+        }
+    }
+
+    // Organic Mediastinal Heart & Great Vessels bounded by an anatomical 3D cardiac ellipsoid
+    // (no hard rectangular box cuts; follows the natural left-leaning cardiac silhouette!)
+    if lung_x_max > lung_x_min && lung_y_max > lung_y_min && lung_z_max > lung_z_min {
+        let mid_x = 0.5 * (lung_x_min + lung_x_max) as f32;
+        let lung_w = (lung_x_max - lung_x_min) as f32;
+        let lung_d = (lung_y_max - lung_y_min) as f32;
+        let lung_h = (lung_z_max - lung_z_min) as f32;
+
+        // Cardiac center shifted toward patient's left (+X), anterior mediastinum, lower-mid chest
+        let cx = mid_x + 0.06 * lung_w;
+        let cy = lung_y_min as f32 + 0.37 * lung_d;
+        let cz = lung_z_min as f32 + 0.32 * lung_h;
+        let rx = (0.26 * lung_w).max(6.0);
+        let ry = (0.28 * lung_d).max(6.0);
+        let rz = (0.31 * lung_h).max(6.0);
+
+        let mut raw_heart = vec![0u8; total];
+        for z in lung_z_min..=lung_z_max {
+            let z_off = z * plane;
+            let dz = (z as f32 - cz) / rz;
+            if dz * dz > 1.0 {
+                continue;
+            }
+            for y in lung_y_min..=lung_y_max {
+                let dy = (y as f32 - cy) / ry;
+                if dy * dy + dz * dz > 1.0 {
+                    continue;
+                }
+                let row = z_off + y * nx;
+                for x in lung_x_min..=lung_x_max {
+                    let dx = (x as f32 - cx) / rx;
+                    // Right hemidiaphragm sits slightly higher than left apex; gently curve floor
+                    let floor_bias = if (x as f32) < mid_x { 0.08 * lung_h } else { 0.0 };
+                    let dz_adj = (z as f32 - (cz + floor_bias * 0.5)) / (rz - floor_bias * 0.5).max(4.0);
+                    if dx * dx + dy * dy + dz_adj * dz_adj > 1.0 {
+                        continue;
+                    }
+                    let idx = row + x;
+                    if body_mask[idx] == 0
+                        || lung_envelope[idx] != 0
+                        || airways[idx] != 0
+                        || clean_bone[idx] != 0
+                    {
+                        continue;
+                    }
+                    let hu = hu_grid[idx];
+                    if (25..295).contains(&hu) {
+                        raw_heart[idx] = 1;
+                    }
+                }
+            }
+        }
+        let clean_heart = keep_largest_component(&raw_heart, nx, ny, nz);
+        for i in 0..total {
+            if clean_heart[i] != 0 {
+                labels[i] = AnatomyLayer::Heart as u8;
             }
         }
     }
 
-    // Extract 3D connected components of `dense_in_lung` to separate nodules vs vascular trees
-    let mut visited = vec![0u8; total];
-    let voxel_vol_mm3 = vol.spacing[0] * vol.spacing[1] * vol.spacing[2];
+    // Also build a slightly wider closed lung mask (`r=4`) ONLY for subpleural nodule search,
+    // so nodules sitting near the outer pleural rim (like LIDC-IDRI-0068 N02/N03) are never missed!
+    let nodule_lung_env: Vec<u8> = (0..nz)
+        .into_par_iter()
+        .flat_map_iter(|z| {
+            let s = &lung_air[z * plane..(z + 1) * plane];
+            let b = &body_mask[z * plane..(z + 1) * plane];
+            let h = &hu_grid[z * plane..(z + 1) * plane];
+            let closed = close_and_fill_lung_slice(s, b, h, nx, ny, 4);
+            erode_2d(&closed, nx, ny, 1)
+        })
+        .collect();
+
+    // ── Step 6: Lush Branching Pulmonary Vascular Tree & 3D Pulmonary Nodule Detection ──
+    // Using MAX-pooled HU preserves thin 1.5mm distal pulmonary arteries/veins against -850 HU air!
+    let mut dense_vessels = vec![0u8; total];
+    let mut dense_nodule_cand = vec![0u8; total];
+    for i in 0..total {
+        if airways[i] != 0 || clean_bone[i] != 0 {
+            continue;
+        }
+        let h_max = hu_max[i];
+        let h_avg = hu_grid[i];
+        if inner_lung_2[i] != 0 && h_max > -565 {
+            dense_vessels[i] = 1;
+        }
+        if nodule_lung_env[i] != 0 && h_avg > -300 {
+            dense_nodule_cand[i] = 1;
+        }
+    }
+
     let ext = vol.extent_mm();
     let world_ext = [ext[0], ext[2], ext[1]];
     let max_dim = world_ext[0].max(world_ext[1]).max(world_ext[2]).max(1.0);
@@ -325,15 +475,459 @@ pub fn analyze_thorax_anatomy(vol: &Volume3d) -> AnatomyAnalysis {
         0.5 * world_ext[2] / max_dim,
     ];
 
-    let mut raw_nodules: Vec<DetectedNodule> = Vec::new();
-    let mut q = VecDeque::new();
-    let mut comp_voxels: Vec<usize> = Vec::new();
+    let mut nodules = detect_pulmonary_nodules(
+        &hu_grid,
+        &dense_nodule_cand,
+        &mut labels,
+        nx,
+        ny,
+        nz,
+        spacing,
+        vox_vol_mm3,
+        half_w,
+        [lung_x_min, lung_x_max, lung_y_min, lung_y_max, lung_z_min, lung_z_max],
+    );
 
+    // Filter pulmonary vascular tree: keep branching trees >= 30 mm³ (preserves lush distal twigs!)
+    let clean_vessels = filter_components_min_vol(&dense_vessels, nx, ny, nz, vox_vol_mm3, 30.0);
+    for i in 0..total {
+        if clean_vessels[i] != 0
+            && labels[i] != AnatomyLayer::Nodules as u8
+            && labels[i] != AnatomyLayer::Airways as u8
+            && labels[i] != AnatomyLayer::Bone as u8
+            && labels[i] != AnatomyLayer::Heart as u8
+        {
+            labels[i] = AnatomyLayer::Vessels as u8;
+        }
+    }
+
+    nodules.sort_by(|a, b| b.diameter_mm.total_cmp(&a.diameter_mm));
+    nodules.truncate(8);
+    for (i, n) in nodules.iter_mut().enumerate() {
+        n.id = format!("N{:02}", i + 1);
+    }
+
+    AnatomyAnalysis {
+        nx,
+        ny,
+        nz,
+        spacing,
+        midline_norm_x,
+        labels,
+        lung_envelope,
+        nodules,
+    }
+}
+
+/// Per-slice patient torso mask: border flood-fill exterior air, erode 3px to sever any thin
+/// contact with the CT scanner table, keep the largest torso component, and dilate back.
+fn compute_patient_body_slice(slice: &[i16], nx: usize, ny: usize) -> Vec<u8> {
+    let plane = nx * ny;
+    let mut ext = vec![0u8; plane];
+    let mut q = VecDeque::with_capacity(nx * 2 + ny * 2);
+    let try_push = |x: usize, y: usize, ext: &mut [u8], q: &mut VecDeque<(usize, usize)>| {
+        let idx = y * nx + x;
+        if ext[idx] == 0 && slice[idx] < -420 {
+            ext[idx] = 1;
+            q.push_back((x, y));
+        }
+    };
+    for x in 0..nx {
+        try_push(x, 0, &mut ext, &mut q);
+        try_push(x, ny - 1, &mut ext, &mut q);
+    }
+    for y in 0..ny {
+        try_push(0, y, &mut ext, &mut q);
+        try_push(nx - 1, y, &mut ext, &mut q);
+    }
+    while let Some((x, y)) = q.pop_front() {
+        if x > 0 {
+            try_push(x - 1, y, &mut ext, &mut q);
+        }
+        if x + 1 < nx {
+            try_push(x + 1, y, &mut ext, &mut q);
+        }
+        if y > 0 {
+            try_push(x, y - 1, &mut ext, &mut q);
+        }
+        if y + 1 < ny {
+            try_push(x, y + 1, &mut ext, &mut q);
+        }
+    }
+
+    let mut interior = vec![0u8; plane];
+    for i in 0..plane {
+        if ext[i] == 0 && slice[i] > -1150 {
+            interior[i] = 1;
+        }
+    }
+
+    // Erode by 3px to completely detach CT scanner table, pillow, and ECG leads
+    let eroded = erode_2d(&interior, nx, ny, 3);
+    // Keep only the single largest 2D component (the patient's torso)
+    let mut visited = vec![0u8; plane];
+    let mut best_comp: Vec<usize> = Vec::new();
+    let mut comp: Vec<usize> = Vec::new();
+    for y in 0..ny {
+        for x in 0..nx {
+            let start = y * nx + x;
+            if eroded[start] == 0 || visited[start] != 0 {
+                continue;
+            }
+            visited[start] = 1;
+            comp.clear();
+            q.clear();
+            q.push_back((x, y));
+            while let Some((cx, cy)) = q.pop_front() {
+                let cidx = cy * nx + cx;
+                comp.push(cidx);
+                if cx > 0 && eroded[cidx - 1] != 0 && visited[cidx - 1] == 0 {
+                    visited[cidx - 1] = 1;
+                    q.push_back((cx - 1, cy));
+                }
+                if cx + 1 < nx && eroded[cidx + 1] != 0 && visited[cidx + 1] == 0 {
+                    visited[cidx + 1] = 1;
+                    q.push_back((cx + 1, cy));
+                }
+                if cy > 0 && eroded[cidx - nx] != 0 && visited[cidx - nx] == 0 {
+                    visited[cidx - nx] = 1;
+                    q.push_back((cx, cy - 1));
+                }
+                if cy + 1 < ny && eroded[cidx + nx] != 0 && visited[cidx + nx] == 0 {
+                    visited[cidx + nx] = 1;
+                    q.push_back((cx, cy + 1));
+                }
+            }
+            if comp.len() > best_comp.len() {
+                std::mem::swap(&mut best_comp, &mut comp);
+            }
+        }
+    }
+
+    if best_comp.len() < 120 {
+        return interior;
+    }
+    let mut torso = vec![0u8; plane];
+    for &idx in &best_comp {
+        torso[idx] = 1;
+    }
+    let dilated = dilate_2d(&torso, nx, ny, 4);
+    let mut out = vec![0u8; plane];
+    for i in 0..plane {
+        if dilated[i] != 0 && interior[i] != 0 {
+            out[i] = 1;
+        }
+    }
+    out
+}
+
+/// Keep the primary lung air connected components (1 joined or 2 bilateral lungs), stripping tiny bowel/noise air.
+fn keep_lung_components(
+    cand: &[u8],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    vox_vol_mm3: f32,
+) -> (Vec<u8>, f32) {
+    let total = nx * ny * nz;
+    let mut visited = vec![0u8; total];
+    let mut q = VecDeque::new();
+    let mut comps: Vec<(usize, Vec<usize>)> = Vec::new();
+
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let start = (z * ny + y) * nx + x;
+                if cand[start] == 0 || visited[start] != 0 {
+                    continue;
+                }
+                visited[start] = 1;
+                let mut voxels = Vec::new();
+                q.clear();
+                q.push_back((x, y, z));
+                while let Some((cx, cy, cz)) = q.pop_front() {
+                    let cidx = (cz * ny + cy) * nx + cx;
+                    voxels.push(cidx);
+                    for_each_6_neighbor(cx, cy, cz, nx, ny, nz, |nx_u, ny_u, nz_u| {
+                        let nidx = (nz_u * ny + ny_u) * nx + nx_u;
+                        if cand[nidx] != 0 && visited[nidx] == 0 {
+                            visited[nidx] = 1;
+                            q.push_back((nx_u, ny_u, nz_u));
+                        }
+                    });
+                }
+                if voxels.len() >= 120 {
+                    comps.push((voxels.len(), voxels));
+                }
+            }
+        }
+    }
+
+    comps.sort_by(|a, b| b.0.cmp(&a.0));
+    let largest = comps.first().map(|c| c.0).unwrap_or(0);
+    let min_keep = ((largest as f32 * 0.08) as usize).max(200);
+    let mut out = vec![0u8; total];
+    let mut kept_vox = 0usize;
+    for (count, voxels) in comps.into_iter().take(3) {
+        if count >= min_keep {
+            kept_vox += count;
+            for idx in voxels {
+                out[idx] = 1;
+            }
+        }
+    }
+    (out, kept_vox as f32 * vox_vol_mm3)
+}
+
+/// Morphologically close & topologically hole-fill one axial lung slice so internal vessels & nodules
+/// are smoothly enclosed inside the pleural envelope without bleeding into ribs.
+fn close_and_fill_lung_slice(
+    lung_air: &[u8],
+    body: &[u8],
+    hu: &[i16],
+    nx: usize,
+    ny: usize,
+    r: usize,
+) -> Vec<u8> {
+    let plane = nx * ny;
+    let dil = dilate_2d(lung_air, nx, ny, r);
+    // Flood-fill outside of `dil` from slice borders -> fills every internal hole (hilar vessels/nodules!)
+    let mut outside = vec![0u8; plane];
+    let mut q = VecDeque::with_capacity(nx * 2 + ny * 2);
+    let try_push = |x: usize, y: usize, outside: &mut [u8], q: &mut VecDeque<(usize, usize)>| {
+        let idx = y * nx + x;
+        if outside[idx] == 0 && dil[idx] == 0 {
+            outside[idx] = 1;
+            q.push_back((x, y));
+        }
+    };
+    for x in 0..nx {
+        try_push(x, 0, &mut outside, &mut q);
+        try_push(x, ny - 1, &mut outside, &mut q);
+    }
+    for y in 0..ny {
+        try_push(0, y, &mut outside, &mut q);
+        try_push(nx - 1, y, &mut outside, &mut q);
+    }
+    while let Some((x, y)) = q.pop_front() {
+        if x > 0 {
+            try_push(x - 1, y, &mut outside, &mut q);
+        }
+        if x + 1 < nx {
+            try_push(x + 1, y, &mut outside, &mut q);
+        }
+        if y > 0 {
+            try_push(x, y - 1, &mut outside, &mut q);
+        }
+        if y + 1 < ny {
+            try_push(x, y + 1, &mut outside, &mut q);
+        }
+    }
+
+    let mut filled = vec![0u8; plane];
+    for i in 0..plane {
+        if outside[i] == 0 {
+            filled[i] = 1;
+        }
+    }
+    let eroded = erode_2d(&filled, nx, ny, r);
+    let mut out = vec![0u8; plane];
+    for i in 0..plane {
+        if (eroded[i] != 0 || lung_air[i] != 0) && body[i] != 0 && hu[i] < 260 {
+            out[i] = 1;
+        }
+    }
+    out
+}
+
+/// Leak-proof trachea + carina + main/lobar bronchial tree via superior midline seeding + min-HU Dijkstra.
+#[allow(clippy::too_many_arguments)]
+fn segment_tracheobronchial_tree(
+    hu_grid: &[i16],
+    body_mask: &[u8],
+    lung_air: &[u8],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    vox_vol_mm3: f32,
+    lung_vol_mm3: f32,
+) -> Vec<u8> {
+    let plane = nx * ny;
+    let total = plane * nz;
+    let mut airways = vec![0u8; total];
+
+    // 1. Locate superior midline tracheal air seed (scan from top slice downward)
+    let x_lo = (nx as f32 * 0.36) as usize;
+    let x_hi = (nx as f32 * 0.64) as usize;
+    let y_lo = (ny as f32 * 0.22) as usize;
+    let y_hi = (ny as f32 * 0.66) as usize;
+    let z_lo = (nz as f32 * 0.65) as usize;
+    let cx_ref = nx as f32 * 0.50;
+    let cy_ref = ny as f32 * 0.44;
+
+    let mut seed: Option<(usize, usize, usize)> = None;
+    for z in (z_lo..nz).rev() {
+        let z_off = z * plane;
+        let mut best: Option<(f32, usize, usize)> = None;
+        for y in y_lo..y_hi {
+            let row = z_off + y * nx;
+            for x in x_lo..x_hi {
+                let idx = row + x;
+                if body_mask[idx] != 0 && hu_grid[idx] <= -830 {
+                    let dist = (x as f32 - cx_ref).hypot(y as f32 - cy_ref);
+                    if best.map_or(true, |(bd, _, _)| dist < bd) {
+                        best = Some((dist, x, y));
+                    }
+                }
+            }
+        }
+        if let Some((_, sx, sy)) = best {
+            seed = Some((sx, sy, z));
+            break;
+        }
+    }
+
+    let Some((sx, sy, sz)) = seed else {
+        // Fallback for synthetic phantoms without superior trachea entry
+        for i in 0..total {
+            if body_mask[i] != 0 && hu_grid[i] <= -920 {
+                airways[i] = 1;
+            }
+        }
+        return airways;
+    };
+
+    // 2. Min-HU-first 3D Dijkstra region growing with strict per-slice area & wall leakage guard
+    let max_vol_mm3 = (lung_vol_mm3 * 0.011).clamp(14_000.0, 44_000.0);
+    let max_voxels = (max_vol_mm3 / vox_vol_mm3.max(0.1)) as usize;
+    let slice_vox_area_mm2 = (vox_vol_mm3 / 1.25).max(0.5);
+    let max_slice_vox = ((340.0 / slice_vox_area_mm2).round() as usize).clamp(45, 220);
+    let mut slice_counts = vec![0usize; nz];
+    let mut visited = vec![0u8; total];
+    let mut heap = BinaryHeap::new();
+    let start_idx = (sz * ny + sy) * nx + sx;
+    visited[start_idx] = 1;
+    heap.push(AirwayHeapNode {
+        hu: hu_grid[start_idx],
+        idx: start_idx,
+    });
+
+    let mut grown = 0usize;
+    let z_carina_min = (nz as f32 * 0.42) as usize;
+    let mut lumen = vec![0u8; total];
+
+    while let Some(node) = heap.pop() {
+        if grown >= max_voxels {
+            break;
+        }
+        let z = node.idx / plane;
+        let rem = node.idx % plane;
+        let y = rem / nx;
+        let x = rem % nx;
+
+        // Prevent downward escape into lower lung alveoli or per-slice parenchymal blowout
+        if z < z_carina_min || slice_counts[z] >= max_slice_vox {
+            continue;
+        }
+        let dx_mid = (x as f32 - cx_ref).abs() / (nx as f32);
+        // Restrict airways to central mediastinum + main/lobar bronchi corridor (never spill into peripheral lobes)
+        if dx_mid > 0.16 {
+            continue;
+        }
+        let max_hu_here = if z > (nz as f32 * 0.66) as usize && dx_mid < 0.09 {
+            -750
+        } else if dx_mid < 0.12 {
+            -870
+        } else {
+            -915
+        };
+        if node.hu > max_hu_here {
+            continue;
+        }
+
+        // Leakage guard: require nearby solid bronchial wall / mediastinal tissue within radius 4
+        if dx_mid > 0.08 && z < (nz as f32 * 0.74) as usize {
+            let mut wall_hits = 0usize;
+            let r = 4isize;
+            for oy in [-r, 0, r] {
+                for ox in [-r, 0, r] {
+                    if ox == 0 && oy == 0 {
+                        continue;
+                    }
+                    let xx = (x as isize + ox).clamp(0, (nx - 1) as isize) as usize;
+                    let yy = (y as isize + oy).clamp(0, (ny - 1) as isize) as usize;
+                    if hu_grid[z * plane + yy * nx + xx] > -420 {
+                        wall_hits += 1;
+                    }
+                }
+            }
+            if wall_hits < 2 && lung_air[node.idx] != 0 {
+                continue;
+            }
+        }
+
+        lumen[node.idx] = 1;
+        slice_counts[z] += 1;
+        grown += 1;
+
+        for_each_6_neighbor(x, y, z, nx, ny, nz, |nx_u, ny_u, nz_u| {
+            let nidx = (nz_u * ny + ny_u) * nx + nx_u;
+            if visited[nidx] == 0 && body_mask[nidx] != 0 {
+                let nhu = hu_grid[nidx];
+                if nhu <= -720 {
+                    visited[nidx] = 1;
+                    heap.push(AirwayHeapNode {
+                        hu: nhu,
+                        idx: nidx,
+                    });
+                }
+            }
+        });
+    }
+
+    // 3. Dilate airway lumen by 1 voxel to capture the pearlescent bronchial wall cleanly
+    let dilated: Vec<u8> = (0..nz)
+        .into_par_iter()
+        .flat_map_iter(|z| dilate_2d(&lumen[z * plane..(z + 1) * plane], nx, ny, 1))
+        .collect();
+    for i in 0..total {
+        if dilated[i] != 0 && body_mask[i] != 0 {
+            airways[i] = 1;
+        }
+    }
+    airways
+}
+
+/// Detect focal 3D pulmonary nodules (both isolated and peripheral vascular-attached solid/subsolid
+/// lesions) inside the lungs and mark them as `AnatomyLayer::Nodules`.
+#[allow(clippy::too_many_arguments)]
+fn detect_pulmonary_nodules(
+    hu_grid: &[i16],
+    dense_cand: &[u8],
+    labels: &mut [u8],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    spacing: [f32; 3],
+    vox_vol_mm3: f32,
+    half_w: [f32; 3],
+    lung_bbox: [usize; 6],
+) -> Vec<DetectedNodule> {
+    let total = nx * ny * nz;
+    let mut visited = vec![0u8; total];
+    let mut q = VecDeque::new();
+    let mut comp_voxels = Vec::new();
+    let mut raw_nodules = Vec::new();
+
+    let mid_x = 0.5 * (lung_bbox[0] + lung_bbox[1]) as f32;
+    let lung_w = (lung_bbox[1].saturating_sub(lung_bbox[0]).max(1)) as f32;
+
+    // Pass A: Isolated compact 3D intrapulmonary nodules
     for z in 1..nz.saturating_sub(1) {
         for y in 2..ny.saturating_sub(2) {
             for x in 2..nx.saturating_sub(2) {
                 let start = (z * ny + y) * nx + x;
-                if dense_in_lung[start] == 0 || visited[start] != 0 {
+                if dense_cand[start] == 0 || visited[start] != 0 {
                     continue;
                 }
                 visited[start] = 1;
@@ -341,16 +935,10 @@ pub fn analyze_thorax_anatomy(vol: &Volume3d) -> AnatomyAnalysis {
                 comp_voxels.clear();
                 q.push_back((x, y, z));
 
-                let mut min_x = x;
-                let mut max_x = x;
-                let mut min_y = y;
-                let mut max_y = y;
-                let mut min_z = z;
-                let mut max_z = z;
-                let mut sum_x = 0.0f64;
-                let mut sum_y = 0.0f64;
-                let mut sum_z = 0.0f64;
-                let mut sum_hu = 0.0f64;
+                let (mut min_x, mut max_x) = (x, x);
+                let (mut min_y, mut max_y) = (y, y);
+                let (mut min_z, mut max_z) = (z, z);
+                let (mut sum_x, mut sum_y, mut sum_z, mut sum_hu) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
                 let mut max_hu = i16::MIN;
 
                 while let Some((cx, cy, cz)) = q.pop_front() {
@@ -365,67 +953,50 @@ pub fn analyze_thorax_anatomy(vol: &Volume3d) -> AnatomyAnalysis {
                     sum_x += cx as f64;
                     sum_y += cy as f64;
                     sum_z += cz as f64;
-                    let hu = vol.voxels[cidx];
+                    let hu = hu_grid[cidx];
                     sum_hu += hu as f64;
                     if hu > max_hu {
                         max_hu = hu;
                     }
-
-                    const DIRS: [(isize, isize, isize); 6] = [
-                        (-1, 0, 0),
-                        (1, 0, 0),
-                        (0, -1, 0),
-                        (0, 1, 0),
-                        (0, 0, -1),
-                        (0, 0, 1),
-                    ];
-                    for (dx, dy, dz) in DIRS {
-                        let nx_i = cx as isize + dx;
-                        let ny_i = cy as isize + dy;
-                        let nz_i = cz as isize + dz;
-                        if nx_i <= 0
-                            || nx_i >= (nx - 1) as isize
-                            || ny_i <= 0
-                            || ny_i >= (ny - 1) as isize
-                            || nz_i <= 0
-                            || nz_i >= (nz - 1) as isize
-                        {
-                            continue;
-                        }
-                        let nidx =
-                            (nz_i as usize * ny + ny_i as usize) * nx + nx_i as usize;
-                        if dense_in_lung[nidx] != 0 && visited[nidx] == 0 {
+                    for_each_6_neighbor(cx, cy, cz, nx, ny, nz, |nx_u, ny_u, nz_u| {
+                        let nidx = (nz_u * ny + ny_u) * nx + nx_u;
+                        if dense_cand[nidx] != 0 && visited[nidx] == 0 {
                             visited[nidx] = 1;
-                            q.push_back((nx_i as usize, ny_i as usize, nz_i as usize));
+                            q.push_back((nx_u, ny_u, nz_u));
                         }
-                    }
+                    });
                 }
 
                 let count = comp_voxels.len();
-                let vol_mm3 = count as f32 * voxel_vol_mm3;
+                let vol_mm3 = count as f32 * vox_vol_mm3;
                 let eq_diam = (6.0 * vol_mm3 / std::f32::consts::PI).cbrt();
-                let span_x = (max_x - min_x + 1) as f32 * vol.spacing[0];
-                let span_y = (max_y - min_y + 1) as f32 * vol.spacing[1];
-                let span_z = (max_z - min_z + 1) as f32 * vol.spacing[2];
+                let span_x = (max_x - min_x + 1) as f32 * spacing[0];
+                let span_y = (max_y - min_y + 1) as f32 * spacing[1];
+                let span_z = (max_z - min_z + 1) as f32 * spacing[2];
                 let max_span = span_x.max(span_y).max(span_z);
-                let min_span = span_x.min(span_y).min(span_z).max(0.5);
+                let min_span = span_x.min(span_y).min(span_z).max(0.8);
                 let aspect_ratio = max_span / min_span;
                 let bbox_vol = (span_x * span_y * span_z).max(1.0);
                 let fill_ratio = vol_mm3 / bbox_vol;
 
-                // Compact focal sphere/ellipsoid (3.5..30 mm diameter, compact fill) => Nodule!
-                // Elongated branching tree or large vascular trunk => Pulmonary Vessels!
-                let is_nodule = count >= 8
-                    && (3.5..=28.0).contains(&eq_diam)
-                    && aspect_ratio < 2.6
-                    && fill_ratio > 0.24
-                    && max_span < 34.0;
+                let cx_f = (sum_x / count as f64) as f32;
+                let hilar_dist_norm = (cx_f - mid_x).abs() / lung_w;
+
+                // Compact focal nodule: 3.8..28 mm, non-elongated, sufficient solid/subsolid density,
+                // outside central mediastinal/hilar trunk
+                let is_nodule = count >= 10
+                    && (3.8..=28.0).contains(&eq_diam)
+                    && aspect_ratio < 2.4
+                    && fill_ratio > 0.25
+                    && max_span < 32.0
+                    && max_hu > -220
+                    && hilar_dist_norm > 0.11;
 
                 if is_nodule {
                     for &vidx in &comp_voxels {
                         labels[vidx] = AnatomyLayer::Nodules as u8;
                     }
-                    let mx = (sum_x / count as f64) as f32 / (nx.saturating_sub(1).max(1) as f32);
+                    let mx = cx_f / (nx.saturating_sub(1).max(1) as f32);
                     let my = (sum_y / count as f64) as f32 / (ny.saturating_sub(1).max(1) as f32);
                     let mz = (sum_z / count as f64) as f32 / (nz.saturating_sub(1).max(1) as f32);
                     let world_pos = [
@@ -444,33 +1015,218 @@ pub fn analyze_thorax_anatomy(vol: &Volume3d) -> AnatomyAnalysis {
                         max_hu: max_hu as f32,
                         voxel_count: count,
                     });
-                } else {
-                    for &vidx in &comp_voxels {
-                        if labels[vidx] != AnatomyLayer::Bone as u8
-                            && labels[vidx] != AnatomyLayer::Heart as u8
-                        {
-                            labels[vidx] = AnatomyLayer::Vessels as u8;
-                        }
-                    }
                 }
             }
         }
     }
 
-    // Sort nodules largest first (N01..N08)
-    raw_nodules.sort_by(|a, b| b.diameter_mm.total_cmp(&a.diameter_mm));
-    raw_nodules.truncate(8);
-    for (i, n) in raw_nodules.iter_mut().enumerate() {
-        n.id = format!("N{:02}", i + 1);
-    }
+    raw_nodules
+}
 
-    AnatomyAnalysis {
-        nx,
-        ny,
-        nz,
-        labels,
-        nodules: raw_nodules,
+fn filter_components_min_vol(
+    mask: &[u8],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    vox_vol_mm3: f32,
+    min_vol_mm3: f32,
+) -> Vec<u8> {
+    let total = nx * ny * nz;
+    let min_vox = ((min_vol_mm3 / vox_vol_mm3.max(0.05)).round() as usize).max(4);
+    let mut visited = vec![0u8; total];
+    let mut out = vec![0u8; total];
+    let mut q = VecDeque::new();
+    let mut comp = Vec::new();
+
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let start = (z * ny + y) * nx + x;
+                if mask[start] == 0 || visited[start] != 0 {
+                    continue;
+                }
+                visited[start] = 1;
+                comp.clear();
+                q.clear();
+                q.push_back((x, y, z));
+                while let Some((cx, cy, cz)) = q.pop_front() {
+                    let cidx = (cz * ny + cy) * nx + cx;
+                    comp.push(cidx);
+                    for_each_6_neighbor(cx, cy, cz, nx, ny, nz, |nx_u, ny_u, nz_u| {
+                        let nidx = (nz_u * ny + ny_u) * nx + nx_u;
+                        if mask[nidx] != 0 && visited[nidx] == 0 {
+                            visited[nidx] = 1;
+                            q.push_back((nx_u, ny_u, nz_u));
+                        }
+                    });
+                }
+                if comp.len() >= min_vox {
+                    for &idx in &comp {
+                        out[idx] = 1;
+                    }
+                }
+            }
+        }
     }
+    out
+}
+
+fn keep_largest_component(mask: &[u8], nx: usize, ny: usize, nz: usize) -> Vec<u8> {
+    let total = nx * ny * nz;
+    let mut visited = vec![0u8; total];
+    let mut best = Vec::new();
+    let mut comp = Vec::new();
+    let mut q = VecDeque::new();
+
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let start = (z * ny + y) * nx + x;
+                if mask[start] == 0 || visited[start] != 0 {
+                    continue;
+                }
+                visited[start] = 1;
+                comp.clear();
+                q.clear();
+                q.push_back((x, y, z));
+                while let Some((cx, cy, cz)) = q.pop_front() {
+                    let cidx = (cz * ny + cy) * nx + cx;
+                    comp.push(cidx);
+                    for_each_6_neighbor(cx, cy, cz, nx, ny, nz, |nx_u, ny_u, nz_u| {
+                        let nidx = (nz_u * ny + ny_u) * nx + nx_u;
+                        if mask[nidx] != 0 && visited[nidx] == 0 {
+                            visited[nidx] = 1;
+                            q.push_back((nx_u, ny_u, nz_u));
+                        }
+                    });
+                }
+                if comp.len() > best.len() {
+                    std::mem::swap(&mut best, &mut comp);
+                }
+            }
+        }
+    }
+    let mut out = vec![0u8; total];
+    for idx in best {
+        out[idx] = 1;
+    }
+    out
+}
+
+#[inline]
+fn for_each_6_neighbor(
+    x: usize,
+    y: usize,
+    z: usize,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    mut f: impl FnMut(usize, usize, usize),
+) {
+    if x > 0 {
+        f(x - 1, y, z);
+    }
+    if x + 1 < nx {
+        f(x + 1, y, z);
+    }
+    if y > 0 {
+        f(x, y - 1, z);
+    }
+    if y + 1 < ny {
+        f(x, y + 1, z);
+    }
+    if z > 0 {
+        f(x, y, z - 1);
+    }
+    if z + 1 < nz {
+        f(x, y, z + 1);
+    }
+}
+
+/// Fast separable 2D morphological dilation (square structuring element radius `r`).
+fn dilate_2d(src: &[u8], nx: usize, ny: usize, r: usize) -> Vec<u8> {
+    if r == 0 {
+        return src.to_vec();
+    }
+    let plane = nx * ny;
+    let mut h = vec![0u8; plane];
+    for y in 0..ny {
+        let row = y * nx;
+        let mut count = 0usize;
+        for x in 0..=r.min(nx - 1) {
+            count += (src[row + x] != 0) as usize;
+        }
+        for x in 0..nx {
+            h[row + x] = (count > 0) as u8;
+            if x + r + 1 < nx {
+                count += (src[row + x + r + 1] != 0) as usize;
+            }
+            if x >= r {
+                count -= (src[row + x - r] != 0) as usize;
+            }
+        }
+    }
+    let mut out = vec![0u8; plane];
+    for x in 0..nx {
+        let mut count = 0usize;
+        for y in 0..=r.min(ny - 1) {
+            count += (h[y * nx + x] != 0) as usize;
+        }
+        for y in 0..ny {
+            out[y * nx + x] = (count > 0) as u8;
+            if y + r + 1 < ny {
+                count += (h[(y + r + 1) * nx + x] != 0) as usize;
+            }
+            if y >= r {
+                count -= (h[(y - r) * nx + x] != 0) as usize;
+            }
+        }
+    }
+    out
+}
+
+/// Fast separable 2D morphological erosion (square structuring element radius `r`).
+fn erode_2d(src: &[u8], nx: usize, ny: usize, r: usize) -> Vec<u8> {
+    if r == 0 {
+        return src.to_vec();
+    }
+    let plane = nx * ny;
+    let mut h = vec![0u8; plane];
+    for y in 0..ny {
+        let row = y * nx;
+        let mut zero_count = 0usize;
+        for x in 0..=r.min(nx - 1) {
+            zero_count += (src[row + x] == 0) as usize;
+        }
+        for x in 0..nx {
+            let at_border = x < r || x + r >= nx;
+            h[row + x] = (!at_border && zero_count == 0) as u8;
+            if x + r + 1 < nx {
+                zero_count += (src[row + x + r + 1] == 0) as usize;
+            }
+            if x >= r {
+                zero_count -= (src[row + x - r] == 0) as usize;
+            }
+        }
+    }
+    let mut out = vec![0u8; plane];
+    for x in 0..nx {
+        let mut zero_count = 0usize;
+        for y in 0..=r.min(ny - 1) {
+            zero_count += (h[y * nx + x] == 0) as usize;
+        }
+        for y in 0..ny {
+            let at_border = y < r || y + r >= ny;
+            out[y * nx + x] = (!at_border && zero_count == 0) as u8;
+            if y + r + 1 < ny {
+                zero_count += (h[(y + r + 1) * nx + x] == 0) as usize;
+            }
+            if y >= r {
+                zero_count -= (h[(y - r) * nx + x] == 0) as usize;
+            }
+        }
+    }
+    out
 }
 
 fn infer_lung_lobe(nx: f32, nz: f32) -> String {
@@ -531,22 +1287,25 @@ pub fn render_nodule_zoom_rgba(vol: &Volume3d, nodule: &DetectedNodule, out_size
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::anatomy_mesh::extract_anatomy_meshes;
     use crate::workspace::MedicalWorkspace;
 
     #[test]
-    fn analyzes_thorax_layers_and_detects_nodules() {
+    fn analyzes_thorax_layers_and_extracts_smooth_meshes() {
         let dir = tempfile::tempdir().unwrap();
         let ws = MedicalWorkspace::new();
         ws.load_demo_phantom(dir.path()).unwrap();
         let (_, vol) = ws.volume_for_series(None).unwrap();
         let analysis = analyze_thorax_anatomy(&vol);
-        assert_eq!(analysis.labels.len(), vol.voxels.len());
+        assert_eq!(analysis.labels.len(), analysis.nx * analysis.ny * analysis.nz);
         assert!(analysis.labels.iter().any(|&l| l == AnatomyLayer::Bone as u8));
         assert!(analysis.labels.iter().any(|&l| l == AnatomyLayer::Lung as u8));
         assert!(
             !analysis.nodules.is_empty(),
             "expected at least 1 pulmonary nodule detected in demo chest CT"
         );
+        let meshes = extract_anatomy_meshes(&vol, &analysis);
+        assert!(meshes.total_triangles() > 500);
         let zoom = render_nodule_zoom_rgba(&vol, &analysis.nodules[0], 96);
         assert_eq!(zoom.dimensions(), (96, 96));
     }

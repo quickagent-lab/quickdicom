@@ -17,6 +17,7 @@ use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use qa_3d_core::{ExportBackground, PathTraceOptions, render_pathtrace};
 use qa_med_core::anatomy::analyze_thorax_anatomy;
+use qa_med_core::anatomy_mesh::extract_anatomy_meshes;
 use qa_med_core::isosurface::{
     IsosurfaceOptions, IsosurfacePreset, build_quick3d_scene, export_mesh_stl_binary,
     export_volume_mesh, extract_isosurface,
@@ -24,8 +25,8 @@ use qa_med_core::isosurface::{
 use qa_med_core::model::Volume3dPreset;
 use qa_med_core::workspace::MedicalWorkspace;
 use qa_med_renderer::{
-    VolumeRenderParams, VolumeVisualMode, draw_callouts_onto_image, render_volume_offscreen,
-    render_volume_offscreen_with_labels,
+    VolumeRenderParams, VolumeVisualMode, draw_callouts_onto_image,
+    render_anatomy_meshes_offscreen, render_volume_offscreen,
 };
 use serde_json::json;
 
@@ -42,14 +43,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run a complete showcase demo using the built-in synthetic Chest CT phantom:
-    /// generates Quad MPR+3D, WGPU 3D volume renders, Surface Nets STL/GLB meshes, and Quick3D path-traced bone render.
+    /// Run a complete showcase demo using a real DICOM CT directory or the built-in HD Thorax phantom:
+    /// generates 4x MSAA Fresnel X-Ray, Exploded View, Realistic PBR, Nebula, Quad MPR+3D & Quick3D path-traced bone.
     Demo {
+        /// Optional DICOM file/directory path (defaults to built-in 96-slice HD Thorax phantom).
+        #[arg(long)]
+        input: Option<String>,
         /// Output directory for generated showcase assets.
         #[arg(long, default_value = "assets/showcase")]
         out: PathBuf,
         /// Optional render width/height for 3D images.
-        #[arg(long, default_value_t = 640)]
+        #[arg(long, default_value_t = 960)]
         size: u32,
     },
     /// Inspect study/series metadata, physical voxel spacing, and HU statistics.
@@ -145,41 +149,78 @@ fn parse_3d_preset(name: &str) -> Volume3dPreset {
     }
 }
 
-fn run_demo(out_dir: &Path, size: u32) -> Result<()> {
+fn run_demo(input: Option<&str>, out_dir: &Path, size: u32) -> Result<()> {
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create {}", out_dir.display()))?;
 
-    // Load the 96-slice HD Thoracic Anatomy CT phantom (branching vessels, trachea, ribs & 5 nodules)
     let ws = MedicalWorkspace::new();
-    let cache_dir = std::env::temp_dir().join("quickdicom_hd_thorax_showcase");
-    ws.load_hd_thorax_phantom(&cache_dir)?;
+    let t0 = std::time::Instant::now();
+    if let Some(path) = input {
+        ws.open_path(Path::new(path))?;
+    } else {
+        let cache_dir = std::env::temp_dir().join("quickdicom_hd_thorax_showcase");
+        ws.load_hd_thorax_phantom(&cache_dir)?;
+    }
 
     let (_, vol) = ws
         .volume_for_series(None)
-        .ok_or_else(|| anyhow!("HD thorax phantom volume missing"))?;
+        .ok_or_else(|| anyhow!("thorax volume missing"))?;
+    let t_load = t0.elapsed();
+
+    let t1 = std::time::Instant::now();
     let analysis = analyze_thorax_anatomy(&vol);
+    let t_seg = t1.elapsed();
+
+    let t2 = std::time::Instant::now();
+    let meshes = extract_anatomy_meshes(&vol, &analysis);
+    let t_mesh = t2.elapsed();
+
     println!(
-        "Analyzed HD Thorax CT ({}x{}x{}): detected {} focal pulmonary nodules",
+        "CT Volume {}x{}x{} (spacing {:.2}x{:.2}x{:.2} mm) | load={:.2}s seg={:.2}s mesh={:.2}s",
         vol.nx,
         vol.ny,
         vol.nz,
-        analysis.nodules.len()
+        vol.spacing[0],
+        vol.spacing[1],
+        vol.spacing[2],
+        t_load.as_secs_f32(),
+        t_seg.as_secs_f32(),
+        t_mesh.as_secs_f32()
     );
+    for (i, l) in qa_med_core::anatomy::AnatomyLayer::ALL.iter().enumerate() {
+        println!(
+            "  Layer {} ({}): {} verts, {} tris",
+            i + 1,
+            l.label_cn(),
+            meshes.layers[i].positions.len(),
+            meshes.layers[i].triangle_count()
+        );
+    }
+    println!("Detected {} focal pulmonary nodules:", analysis.nodules.len());
+    for n in &analysis.nodules {
+        println!(
+            "  {} {} | diam={:.1} mm | vol={:.1} mm³ | mean={:.0} HU | max={:.0} HU | norm=({:.2},{:.2},{:.2})",
+            n.id,
+            n.lobe,
+            n.diameter_mm,
+            n.volume_mm3,
+            n.mean_hu,
+            n.max_hu,
+            n.center_norm[0],
+            n.center_norm[1],
+            n.center_norm[2]
+        );
+    }
 
-    // 1. Fresnel X-Ray Multi-Layer Thorax + 3D Nodule Callout Pins (N01..N05)
+    // 1. 4x MSAA Fresnel X-Ray Multi-Layer Thorax + 3D Nodule Callouts
     let mut xray_params = VolumeRenderParams::default();
     xray_params.visual_mode = VolumeVisualMode::XRay;
-    xray_params.camera.yaw_deg = -8.0;
-    xray_params.camera.pitch_deg = 6.0;
-    xray_params.camera.distance = 1.92;
+    xray_params.camera.yaw_deg = -6.0;
+    xray_params.camera.pitch_deg = 5.0;
+    xray_params.camera.distance = 1.68;
     xray_params.focus_world = analysis.nodules.first().map(|n| n.world_pos);
-    let (mut xray_img, backend) = render_volume_offscreen_with_labels(
-        &vol,
-        Some(&analysis.labels),
-        &xray_params,
-        size,
-        size,
-    )?;
+    let (mut xray_img, backend) =
+        render_anatomy_meshes_offscreen(&vol, &meshes, &xray_params, size, size)?;
     draw_callouts_onto_image(
         &mut xray_img,
         &xray_params.camera,
@@ -190,24 +231,24 @@ fn run_demo(out_dir: &Path, size: u32) -> Result<()> {
     let xray_path = out_dir.join("thorax_xray_annotated.png");
     xray_img.save(&xray_path)?;
     println!(
-        "[1/5] Fresnel X-Ray Thorax + 3D Callouts ({backend}, {size}x{size}): {}",
+        "[1/5] 4x MSAA Fresnel X-Ray Thorax ({backend}, {size}x{size}): {}",
         xray_path.display()
     );
 
-    // 2. Exploded View ("结构拆解") separating lungs, vessels, airways, heart & skeleton
+    // 2. Exploded View ("结构拆解") + Synchronized Axial CT Slice Plane ("切面联动")
     let mut exploded_params = xray_params;
-    exploded_params.explode_factor = 0.62;
+    exploded_params.explode_factor = 0.52;
     exploded_params.show_slice_planes = true;
-    exploded_params.camera.yaw_deg = -24.0;
+    exploded_params.slice_norm = analysis
+        .nodules
+        .first()
+        .map(|n| n.center_norm)
+        .unwrap_or([0.5, 0.5, 0.55]);
+    exploded_params.camera.yaw_deg = -22.0;
     exploded_params.camera.pitch_deg = 12.0;
-    exploded_params.camera.distance = 2.28;
-    let (mut exploded_img, _) = render_volume_offscreen_with_labels(
-        &vol,
-        Some(&analysis.labels),
-        &exploded_params,
-        size,
-        size,
-    )?;
+    exploded_params.camera.distance = 2.02;
+    let (mut exploded_img, _) =
+        render_anatomy_meshes_offscreen(&vol, &meshes, &exploded_params, size, size)?;
     draw_callouts_onto_image(
         &mut exploded_img,
         &exploded_params.camera,
@@ -218,32 +259,43 @@ fn run_demo(out_dir: &Path, size: u32) -> Result<()> {
     let exploded_path = out_dir.join("thorax_exploded_layers.png");
     exploded_img.save(&exploded_path)?;
     println!(
-        "[2/5] Exploded Anatomy Layers + Slice Plane ({backend}, {size}x{size}): {}",
+        "[2/5] 4x MSAA Exploded Anatomy + Slice Plane ({backend}, {size}x{size}): {}",
         exploded_path.display()
     );
 
-    // 3. Nebula Luminous Volumetric Mode ("星云模式")
+    // 3. Realistic Studio PBR Mode ("写实模式")
+    let mut realistic_params = xray_params;
+    realistic_params.visual_mode = VolumeVisualMode::Realistic;
+    realistic_params.camera.yaw_deg = -18.0;
+    realistic_params.camera.pitch_deg = 8.0;
+    realistic_params.camera.distance = 1.72;
+    let (realistic_img, _) =
+        render_anatomy_meshes_offscreen(&vol, &meshes, &realistic_params, size, size)?;
+    let realistic_path = out_dir.join("thorax_realistic_3d.png");
+    realistic_img.save(&realistic_path)?;
+    println!(
+        "[3/5] 4x MSAA Realistic Studio PBR ({backend}, {size}x{size}): {}",
+        realistic_path.display()
+    );
+
+    // 4. Nebula Holographic Luminous Mode ("星云模式")
     let mut nebula_params = xray_params;
     nebula_params.visual_mode = VolumeVisualMode::Nebula;
-    nebula_params.camera.yaw_deg = 18.0;
-    nebula_params.camera.pitch_deg = 10.0;
-    nebula_params.camera.distance = 1.98;
-    let (nebula_img, _) = render_volume_offscreen_with_labels(
-        &vol,
-        Some(&analysis.labels),
-        &nebula_params,
-        size,
-        size,
-    )?;
+    nebula_params.camera.yaw_deg = 14.0;
+    nebula_params.camera.pitch_deg = 7.0;
+    nebula_params.camera.distance = 1.72;
+    let (nebula_img, _) =
+        render_anatomy_meshes_offscreen(&vol, &meshes, &nebula_params, size, size)?;
     let nebula_path = out_dir.join("thorax_nebula_3d.png");
     nebula_img.save(&nebula_path)?;
     println!(
-        "[3/5] Nebula Luminous Mode ({backend}, {size}x{size}): {}",
+        "[4/5] 4x MSAA Nebula Hologram ({backend}, {size}x{size}): {}",
         nebula_path.display()
     );
 
-    // 4. 96-slice Quad 2x2 Radiological MPR + Realistic 3D Volume View
+    // 5. Quad 2x2 Radiological MPR + 3D View (Lung Window on real CT!)
     ws.apply_action(json!({ "action": "set_mpr", "quad_mpr_3d": true }))?;
+    ws.apply_action(json!({ "action": "set_window", "preset": "lung", "apply_all": true }))?;
     if let Some(n0) = analysis.nodules.first() {
         ws.apply_action(json!({
             "action": "set_mpr",
@@ -253,73 +305,68 @@ fn run_demo(out_dir: &Path, size: u32) -> Result<()> {
     ws.apply_action(json!({
         "action": "set_3d",
         "viewport": 3,
-        "preset": "thorax",
-        "yaw_deg": -22.0,
-        "pitch_deg": 12.0,
-        "clip": 0.18,
+        "preset": "bone",
+        "yaw_deg": -20.0,
+        "pitch_deg": 10.0,
+        "clip": 0.0,
     }))?;
     let (quad_png, qw, qh, summary) = ws.render_ai_capture_png("layout", None, None, 480)?;
     let quad_path = out_dir.join("quad_mpr_3d.png");
     std::fs::write(&quad_path, &quad_png)?;
-    println!("[4/5] HD Quad MPR+3D ({qw}x{qh}): {} — {summary}", quad_path.display());
+    println!("[5/5] Quad MPR+3D ({qw}x{qh}): {} — {summary}", quad_path.display());
 
-    // 5. Surface Nets Thoracic Skeleton -> STL + GLB + Quick3D Path Tracing!
-    let (mesh, stats) = extract_isosurface(
-        &vol,
-        IsosurfaceOptions {
-            threshold_hu: IsosurfacePreset::BONE.threshold_hu,
-            stride: 2,
-            smooth_iterations: 5,
-            unit_scale: 0.01,
-            center_at_origin: true,
-        },
-    )?;
-    let (mesh_mm, _) = extract_isosurface(
-        &vol,
-        IsosurfaceOptions {
-            threshold_hu: IsosurfacePreset::BONE.threshold_hu,
-            stride: 2,
-            smooth_iterations: 5,
-            unit_scale: 1.0,
-            center_at_origin: true,
-        },
-    )?;
-    let stl_path = out_dir.join("bone_cage.stl");
-    export_mesh_stl_binary(&mesh_mm, &stl_path)?;
-
-    let scene = build_quick3d_scene("QuickDICOM HD Rib Cage -> Quick3D", mesh, IsosurfacePreset::BONE);
-    let glb_path = out_dir.join("bone_cage.glb");
-    qa_3d_core::export_scene_glb(&scene, &glb_path)?;
-
-    let pt_out = render_pathtrace(
-        &scene,
-        PathTraceOptions {
-            width: size,
-            height: (size * 3 / 4).max(256),
-            samples: 12,
-            max_bounces: 4,
-            seed: 42,
-            denoise: true,
-            background: ExportBackground::Sky,
-        },
-        None,
-    )?;
-    let pt_path = out_dir.join("quick3d_bone_pathtrace.png");
-    pt_out.write_png(&pt_path)?;
-    println!(
-        "[5/5] Quick3D Path-Traced HD Skeleton ({} verts, {} tris, {:.0} mm²): {}",
-        stats.vertex_count,
-        stats.triangle_count,
-        stats.surface_area_mm2,
-        pt_path.display(),
-    );
+    // Keep Surface Nets bone mesh export when running on built-in demo
+    if input.is_none() {
+        let (mesh, stats) = extract_isosurface(
+            &vol,
+            IsosurfaceOptions {
+                threshold_hu: IsosurfacePreset::BONE.threshold_hu,
+                stride: 2,
+                smooth_iterations: 5,
+                unit_scale: 0.01,
+                center_at_origin: true,
+            },
+        )?;
+        let (mesh_mm, _) = extract_isosurface(
+            &vol,
+            IsosurfaceOptions {
+                threshold_hu: IsosurfacePreset::BONE.threshold_hu,
+                stride: 2,
+                smooth_iterations: 5,
+                unit_scale: 1.0,
+                center_at_origin: true,
+            },
+        )?;
+        export_mesh_stl_binary(&mesh_mm, &out_dir.join("bone_cage.stl"))?;
+        let scene =
+            build_quick3d_scene("QuickDICOM HD Rib Cage -> Quick3D", mesh, IsosurfacePreset::BONE);
+        qa_3d_core::export_scene_glb(&scene, &out_dir.join("bone_cage.glb"))?;
+        let pt_out = render_pathtrace(
+            &scene,
+            PathTraceOptions {
+                width: size.min(640),
+                height: (size.min(640) * 3 / 4).max(256),
+                samples: 12,
+                max_bounces: 4,
+                seed: 42,
+                denoise: true,
+                background: ExportBackground::Sky,
+            },
+            None,
+        )?;
+        pt_out.write_png(&out_dir.join("quick3d_bone_pathtrace.png"))?;
+        println!(
+            "  + Quick3D Path-Traced Bone ({} verts, {} tris)",
+            stats.vertex_count, stats.triangle_count
+        );
+    }
     Ok(())
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Demo { out, size } => run_demo(&out, size),
+        Commands::Demo { input, out, size } => run_demo(input.as_deref(), &out, size),
         Commands::Info { input } => {
             let ws = load_workspace(&input)?;
             let snap = ws.snapshot();

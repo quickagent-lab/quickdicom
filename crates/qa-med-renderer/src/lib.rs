@@ -10,6 +10,7 @@
 //!   synchronized MPR slice-plane overlay ("切面联动"), 4x RGSS anti-aliasing, and 3D callout labels.
 
 pub mod annotate;
+pub mod mesh_pipeline;
 
 use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
@@ -20,6 +21,7 @@ use qa_med_core::model::{ViewportState, Volume3dPreset};
 use qa_med_core::volume3d::Volume3d;
 
 pub use annotate::{ProjectedCallout, draw_callouts_onto_image, layout_nodule_callouts};
+pub use mesh_pipeline::{MedicalMeshPipeline, render_anatomy_meshes_offscreen};
 
 /// Normalize HU `[-1024, +3072]` into `[0.0, 1.0]` for 3D texture lookup.
 pub const HU_MIN: f32 = -1024.0;
@@ -801,7 +803,7 @@ fn render_volume_wgpu_offscreen(
     Ok(img)
 }
 
-fn pollster_block<F: std::future::Future>(fut: F) -> F::Output {
+pub(crate) fn pollster_block<F: std::future::Future>(fut: F) -> F::Output {
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
     let mut fut = std::pin::pin!(fut);
@@ -816,25 +818,29 @@ fn pollster_block<F: std::future::Future>(fut: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qa_med_core::anatomy_mesh::extract_anatomy_meshes;
     use qa_med_core::workspace::MedicalWorkspace;
 
     #[test]
-    fn offscreen_volume_renders_non_empty_bone_and_xray_images() {
+    fn offscreen_volume_and_msaa_mesh_render_non_empty_images() {
         let dir = tempfile::tempdir().unwrap();
         let ws = MedicalWorkspace::new();
         ws.load_demo_phantom(dir.path()).unwrap();
         let (_, vol) = ws.volume_for_series(None).unwrap();
+        let analysis = analyze_thorax_anatomy(&vol);
+        let meshes = extract_anatomy_meshes(&vol, &analysis);
         let mut params = VolumeRenderParams::default();
         params.visual_mode = VolumeVisualMode::XRay;
-        let (img, backend) = render_volume_offscreen(&vol, &params, 256, 256).unwrap();
-        assert_eq!(img.dimensions(), (256, 256));
-        let bright_pixels = img
+        let (mesh_img, mesh_backend) =
+            render_anatomy_meshes_offscreen(&vol, &meshes, &params, 256, 256).unwrap();
+        assert_eq!(mesh_img.dimensions(), (256, 256));
+        let bright = mesh_img
             .pixels()
-            .filter(|p| p[0] > 70 || p[1] > 70 || p[2] > 70)
+            .filter(|p| p[0] > 60 || p[1] > 60 || p[2] > 60)
             .count();
         assert!(
-            bright_pixels > 500,
-            "expected visible XRay rendering via {backend}, got {bright_pixels} bright pixels"
+            bright > 500,
+            "expected visible 4x MSAA mesh render via {mesh_backend}, got {bright} bright pixels"
         );
     }
 }

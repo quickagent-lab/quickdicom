@@ -14,8 +14,9 @@ use iced::widget::{button, column, container, image, row, slider, space, stack, 
 use iced::{Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Task, Theme};
 use qa_3d_core::StandardView;
 use qa_med_core::anatomy::{
-    AnatomyAnalysis, DetectedNodule, analyze_thorax_anatomy, render_nodule_zoom_rgba,
+    DetectedNodule, analyze_thorax_anatomy, render_nodule_zoom_rgba,
 };
+use qa_med_core::anatomy_mesh::{AnatomyMeshSet, extract_anatomy_meshes};
 use qa_med_core::isosurface::{IsosurfaceOptions, IsosurfacePreset, export_volume_mesh};
 use qa_med_core::model::{LayoutMode, ViewMode, Volume3dPreset, WorkspaceSnapshot};
 use qa_med_core::volume3d::Volume3d;
@@ -267,7 +268,7 @@ struct ViewerApp {
     slice_handles: [Option<image::Handle>; 4],
     volume: Option<(u64, Arc<Volume3d>)>,
     analyzed_vol_key: u64,
-    anatomy_labels: Option<Arc<Vec<u8>>>,
+    anatomy_meshes: Option<Arc<AnatomyMeshSet>>,
     nodules: Arc<Vec<DetectedNodule>>,
     selected_nodule: Option<usize>,
     nodule_zoom_handle: Option<image::Handle>,
@@ -309,7 +310,7 @@ impl ViewerApp {
             slice_handles: [None, None, None, None],
             volume: None,
             analyzed_vol_key: 0,
-            anatomy_labels: None,
+            anatomy_meshes: None,
             nodules: Arc::new(Vec::new()),
             selected_nodule: None,
             nodule_zoom_handle: None,
@@ -340,19 +341,20 @@ impl ViewerApp {
 
     fn refresh_anatomy_if_needed(&mut self) {
         let Some((key, ref vol)) = self.volume else {
-            self.anatomy_labels = None;
+            self.anatomy_meshes = None;
             self.nodules = Arc::new(Vec::new());
             self.selected_nodule = None;
             self.nodule_zoom_handle = None;
             return;
         };
-        if self.analyzed_vol_key == key && self.anatomy_labels.is_some() {
+        if self.analyzed_vol_key == key && self.anatomy_meshes.is_some() {
             return;
         }
-        let AnatomyAnalysis { labels, nodules, .. } = analyze_thorax_anatomy(vol);
+        let analysis = analyze_thorax_anatomy(vol);
+        let meshes = extract_anatomy_meshes(vol, &analysis);
         self.analyzed_vol_key = key;
-        self.anatomy_labels = Some(Arc::new(labels));
-        self.nodules = Arc::new(nodules);
+        self.anatomy_meshes = Some(Arc::new(meshes));
+        self.nodules = Arc::new(analysis.nodules);
         if !self.nodules.is_empty() {
             self.selected_nodule = Some(0);
             self.refresh_nodule_zoom();
@@ -937,7 +939,7 @@ impl ViewerApp {
             volume_3d_view(
                 VolumeViewportWidget {
                     volume: Arc::clone(vol),
-                    labels: self.anatomy_labels.as_ref().map(Arc::clone),
+                    meshes: self.anatomy_meshes.as_ref().map(Arc::clone),
                     nodules: Arc::clone(&self.nodules),
                     selected_nodule: self.selected_nodule,
                     show_callouts: self.show_callouts,

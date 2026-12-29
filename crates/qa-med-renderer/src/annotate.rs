@@ -39,7 +39,7 @@ pub fn layout_nodule_callouts(
         let wp = Vec3::new(
             n.world_pos[0] + side * 0.12 * explode_factor,
             n.world_pos[1],
-            n.world_pos[2],
+            n.world_pos[2] + 0.05 * explode_factor,
         );
         let clip = vp * wp.extend(1.0);
         if clip.w <= 1e-4 {
@@ -117,22 +117,26 @@ pub fn draw_callouts_onto_image(
     let (w, h) = img.dimensions();
     let callouts = layout_nodule_callouts(camera, nodules, explode_factor, w as f32, h as f32);
 
+    let scale = if w >= 720 { 2i32 } else { 1i32 };
+    let bw = 74 * scale;
+    let bh = 18 * scale;
+
     for c in &callouts {
         let is_sel = selected_idx == Some(c.index);
         let line_col = if is_sel {
             Rgba([251, 191, 36, 255])
         } else {
-            Rgba([217, 152, 54, 210])
+            Rgba([217, 152, 54, 215])
         };
         let box_bg = if is_sel {
-            Rgba([245, 158, 11, 235])
+            Rgba([245, 158, 11, 240])
         } else {
-            Rgba([14, 22, 36, 220])
+            Rgba([12, 20, 34, 226])
         };
         let box_border = if is_sel {
             Rgba([254, 240, 138, 255])
         } else {
-            Rgba([180, 130, 56, 210])
+            Rgba([196, 142, 62, 220])
         };
         let text_col = if is_sel {
             Rgba([15, 23, 42, 255])
@@ -140,52 +144,57 @@ pub fn draw_callouts_onto_image(
             Rgba([241, 245, 249, 255])
         };
 
-        let bx = c.label_px[0].round() as i32;
-        let by = c.label_px[1].round() as i32;
-        let bw = 118i32;
-        let bh = 22i32;
+        let bx = if c.on_right {
+            (w as i32 - (w as f32 * 0.035).round() as i32 - bw).max(8)
+        } else {
+            (w as f32 * 0.035).round() as i32
+        };
+        let by = (c.label_px[1].round() as i32).clamp(32, h as i32 - bh - 48);
         let attach_x = if c.on_right { bx } else { bx + bw };
         let attach_y = by + bh / 2;
+        let elbow_x = if c.on_right {
+            (attach_x as f32 - 22.0 * scale as f32).max(c.anchor_px[0] + 16.0)
+        } else {
+            (attach_x as f32 + 22.0 * scale as f32).min(c.anchor_px[0] - 16.0)
+        };
 
-        // Leader line: anchor -> elbow -> badge edge
-        draw_line(
+        // Anti-aliased leader line: anchor -> elbow -> badge edge
+        draw_line_aa(img, c.anchor_px[0], c.anchor_px[1], elbow_x, attach_y as f32, line_col);
+        draw_line_aa(img, elbow_x, attach_y as f32, attach_x as f32, attach_y as f32, line_col);
+
+        // Glowing amber anchor ring at 3D nodule center
+        draw_filled_circle(
             img,
             c.anchor_px[0],
             c.anchor_px[1],
-            c.elbow_px[0],
-            c.elbow_px[1],
-            line_col,
+            if is_sel { 8.5 } else { 6.0 },
+            Rgba([251, 182, 36, 115]),
         );
-        draw_line(
+        draw_filled_circle(
             img,
-            c.elbow_px[0],
-            c.elbow_px[1],
-            attach_x as f32,
-            attach_y as f32,
-            line_col,
+            c.anchor_px[0],
+            c.anchor_px[1],
+            if is_sel { 4.5 } else { 3.2 },
+            Rgba([254, 240, 138, 255]),
         );
 
-        // Glowing amber anchor ring at 3D nodule center
-        draw_filled_circle(img, c.anchor_px[0], c.anchor_px[1], if is_sel { 6.5 } else { 4.8 }, Rgba([251, 182, 36, 110]));
-        draw_filled_circle(img, c.anchor_px[0], c.anchor_px[1], if is_sel { 3.8 } else { 2.8 }, Rgba([254, 240, 138, 255]));
-
-        // Tag box
+        // Sleek badge box
         fill_rect_alpha(img, bx, by, bw, bh, box_bg);
         stroke_rect(img, bx, by, bw, bh, box_border);
 
         let label = format!("{} {:.1}MM", c.id, c.diameter_mm);
-        draw_bitmap_text(img, bx + 8, by + 7, &label, text_col);
+        draw_bitmap_text_scaled(img, bx + 9 * scale, by + 5 * scale, &label, text_col, scale);
     }
 
     // Bottom-left physical scale bar (`50 MM`)
-    let sb_x = 24;
-    let sb_y = h as i32 - 26;
+    let sb_x = 28;
+    let sb_y = h as i32 - 34;
     let sb_len = (w as f32 * 0.11).round() as i32;
-    let muted = Rgba([148, 175, 198, 220]);
-    draw_line(img, sb_x as f32, sb_y as f32, (sb_x + sb_len) as f32, sb_y as f32, muted);
-    draw_line(img, sb_x as f32, (sb_y - 5) as f32, sb_x as f32, sb_y as f32, muted);
-    draw_line(img, (sb_x + sb_len) as f32, (sb_y - 5) as f32, (sb_x + sb_len) as f32, sb_y as f32, muted);
-    draw_bitmap_text(img, sb_x + 4, sb_y + 5, "50 MM", muted);
+    let muted = Rgba([158, 186, 210, 225]);
+    draw_line_aa(img, sb_x as f32, sb_y as f32, (sb_x + sb_len) as f32, sb_y as f32, muted);
+    draw_line_aa(img, sb_x as f32, (sb_y - 7) as f32, sb_x as f32, sb_y as f32, muted);
+    draw_line_aa(img, (sb_x + sb_len) as f32, (sb_y - 7) as f32, (sb_x + sb_len) as f32, sb_y as f32, muted);
+    draw_bitmap_text_scaled(img, sb_x + 4, sb_y + 7, "50 MM", muted, scale);
 }
 
 fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, src: Rgba<u8>) {
@@ -201,22 +210,41 @@ fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, src: Rgba<u8>) {
     img.put_pixel(x as u32, y as u32, Rgba([r, g, b, 255]));
 }
 
-fn draw_line(img: &mut RgbaImage, x0: f32, y0: f32, x1: f32, y1: f32, col: Rgba<u8>) {
-    let steps = (x1 - x0).hypot(y1 - y0).ceil().max(1.0) as i32;
+fn draw_line_aa(img: &mut RgbaImage, x0: f32, y0: f32, x1: f32, y1: f32, col: Rgba<u8>) {
+    let steps = ((x1 - x0).hypot(y1 - y0) * 2.0).ceil().max(1.0) as i32;
     for i in 0..=steps {
         let t = i as f32 / steps as f32;
-        let x = (x0 + (x1 - x0) * t).round() as i32;
-        let y = (y0 + (y1 - y0) * t).round() as i32;
-        blend_pixel(img, x, y, col);
+        let fx = x0 + (x1 - x0) * t;
+        let fy = y0 + (y1 - y0) * t;
+        let ix = fx.floor() as i32;
+        let iy = fy.floor() as i32;
+        let rx = fx - ix as f32;
+        let ry = fy - iy as f32;
+        for (ox, wx) in [(0, 1.0 - rx), (1, rx)] {
+            for (oy, wy) in [(0, 1.0 - ry), (1, ry)] {
+                let a = (col.0[3] as f32 * wx * wy * 0.72).round().clamp(0.0, 255.0) as u8;
+                if a > 2 {
+                    blend_pixel(img, ix + ox, iy + oy, Rgba([col.0[0], col.0[1], col.0[2], a]));
+                }
+            }
+        }
     }
 }
 
 fn draw_filled_circle(img: &mut RgbaImage, cx: f32, cy: f32, r: f32, col: Rgba<u8>) {
-    let r_i = r.ceil() as i32;
+    let r_i = (r + 1.0).ceil() as i32;
     for dy in -r_i..=r_i {
         for dx in -r_i..=r_i {
-            if (dx as f32).hypot(dy as f32) <= r {
-                blend_pixel(img, cx.round() as i32 + dx, cy.round() as i32 + dy, col);
+            let d = (dx as f32).hypot(dy as f32);
+            if d <= r + 0.8 {
+                let cov = (r + 0.8 - d).clamp(0.0, 1.0);
+                let a = (col.0[3] as f32 * cov).round() as u8;
+                blend_pixel(
+                    img,
+                    cx.round() as i32 + dx,
+                    cy.round() as i32 + dy,
+                    Rgba([col.0[0], col.0[1], col.0[2], a]),
+                );
             }
         }
     }
@@ -241,18 +269,35 @@ fn stroke_rect(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, col: Rgba<u8
     }
 }
 
-/// Crisp 5x7 uppercase/numeric bitmap font for self-contained offscreen medical callout labels.
-fn draw_bitmap_text(img: &mut RgbaImage, mut x: i32, y: i32, text: &str, col: Rgba<u8>) {
+/// Crisp 5x7 uppercase/numeric bitmap font with integer scaling for high-res showcase badges.
+fn draw_bitmap_text_scaled(
+    img: &mut RgbaImage,
+    mut x: i32,
+    y: i32,
+    text: &str,
+    col: Rgba<u8>,
+    scale: i32,
+) {
+    let s = scale.max(1);
     for ch in text.chars() {
         let glyph = glyph_5x7(ch.to_ascii_uppercase());
         for (row_idx, &bits) in glyph.iter().enumerate() {
             for col_idx in 0..5 {
                 if (bits >> (4 - col_idx)) & 1 != 0 {
-                    blend_pixel(img, x + col_idx, y + row_idx as i32, col);
+                    for sy in 0..s {
+                        for sx in 0..s {
+                            blend_pixel(
+                                img,
+                                x + col_idx * s + sx,
+                                y + row_idx as i32 * s + sy,
+                                col,
+                            );
+                        }
+                    }
                 }
             }
         }
-        x += 7;
+        x += 6 * s;
     }
 }
 
