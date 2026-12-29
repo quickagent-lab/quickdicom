@@ -1,0 +1,20 @@
+//! Embeddable Mini QuickAgent — lightweight in-process AI companion scoped strictly to a single
+//! domain application (e.g. QuickDICOM, Quick3D, QuickOffice).
+//!
+//! Features:
+//! - Domain-only tool sandbox (`MiniAgentDomain` trait — zero shell / arbitrary file access)
+//! - Built-in company DeepSeek preset support (via build-time env, sidecar `ai_preset.json`, or
+//!   QuickAgent `providers.yml` import) + one-click switch to DeepSeek / Ollama / OpenAI-compatible
+//! - Multi-turn OpenAI-compatible tool-calling loop with optional multimodal PNG vision & cancel flag
+
+pub mod config;
+pub mod engine;
+
+pub use config::{
+    BuiltinModelSource, MiniModelConfig, ModelPresetKind, import_deepseek_from_quickagent,
+    load_model_config, model_config_path, save_model_config,
+};
+pub use engine::{
+    AgentTurnOutcome, ChatMessage, ChatRole, MiniAgentDomain, ToolOutput, ToolTrace,
+    run_agent_turn, test_model_connection,
+};

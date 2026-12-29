@@ -51,6 +51,11 @@ Traditional open-source medical imaging stacks (3D Slicer, VTK, ITK, OHIF) requi
   - Exports **Binary STL** (exact physical millimeters for 3D-printed surgical guides), **GLB**, and **OBJ+MTL** directly compatible with **Quick3D** (for WGSL/BVH path tracing & implant clearance collision linting).
 - **Shared Studio 3D Controls (`qa-med-iced` + `qa-3d-iced`)**
   - Directly reuses `qa-3d-core::Camera3D` and `qa-3d-iced`'s **Orientation Cube** configured with clinical radiological anatomical labels (**`A / P / L / R / S / I`**), 3D Gizmo handles, and progressive idle refinement.
+- **Embedded Mini QuickAgent (`qa-mini-agent`)**
+  - In-process domain-only AI companion scoped strictly to QuickDICOM's medical imaging tools (zero shell / arbitrary filesystem tools), sharing live `MedicalWorkspace` state so every AI windowing / MPR / 3D / STL action updates the viewport instantaneously.
+  - Built-in **⚙ Model Settings** modal supporting:
+    - **Built-in Company Intranet DeepSeek** (configurable via compile-time `QA_BUILTIN_DEEPSEEK_URL` / `QA_BUILTIN_DEEPSEEK_KEY` / `QA_BUILTIN_DEEPSEEK_MODEL`, sidecar `ai_preset.json` next to the binary, or one-click import from an existing local QuickAgent `providers.yml` — zero secrets hardcoded in source!)
+    - One-click switching to **DeepSeek Official API**, **Local Ollama (offline hospital intranet)**, or any **OpenAI-compatible endpoint**, with connectivity test and local persistence.
 - **Native AI MCP Server (`quickdicom mcp`)**
   - 10 JSON-RPC 2.0 stdio tools ready for **Claude Code**, **Cursor**, **Codex**, and **[QuickAgent](https://github.com/quickagent-lab/quickagent)**, returning embedded PNG captures directly to multimodal models.
 
@@ -102,15 +107,22 @@ quickdicom export-mesh /path/to/dicom_dir --preset bone --out bone.stl --pathtra
 quickdicom anonymize /path/to/dicom_dir --out anonymized_study.zip
 ```
 
-### 3. Launch Native Desktop 3D Viewer (Iced + WGPU + A/P/L/R/S/I Cube)
+### 3. Launch Native Desktop 3D Viewer + Embedded Mini QuickAgent (`--features gui`)
 
 ```bash
 cargo run --release --features gui -p quickdicom -- viewer
 # Or open a local DICOM directory:
 cargo run --release --features gui -p quickdicom -- viewer /path/to/dicom_dir
+
+# Optional: build an internal company edition with pre-wired intranet DeepSeek defaults
+QA_BUILTIN_DEEPSEEK_URL="http://<intranet-host>/v1" \
+QA_BUILTIN_DEEPSEEK_MODEL="deepseek-chat" \
+cargo build --release --features gui -p quickdicom
 ```
 
-Controls match Quick3D Studio: **LMB** Orbit · **RMB / MMB** Pan · **Wheel** Zoom · Click any face on the **A/P/L/R/S/I** Anatomical Cube to snap to exact orthographic standard views.
+Alternatively, place a sidecar `ai_preset.json` beside the executable or click **⚙ 模型设置** in the top bar to switch models, import DeepSeek from an existing QuickAgent installation, or test connectivity.
+
+Controls match Quick3D Studio: **LMB** Orbit (3D) / Drag Crosshair Sync (MPR) · **RMB** Window/Level (2D) or Pan (3D) · **MMB** Pan · **Wheel** Slice/Zoom · Click any face on the **A/P/L/R/S/I** Anatomical Cube to snap to exact orthographic standard views.
 
 ### 4. Connect as an MCP Server (Claude Code / Cursor / Codex / QuickAgent)
 

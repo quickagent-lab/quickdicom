@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run core & renderer tests
-        run: cargo test -p qa-med-core -p qa-med-renderer -p quickdicom
+      - name: Run core, renderer & mini-agent tests
+        run: cargo test -p qa-med-core -p qa-med-renderer -p qa-mini-agent -p quickdicom
       - name: Check CLI & MCP binary
         run: cargo check -p quickdicom

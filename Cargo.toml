@@ -4,16 +4,18 @@ members = [
     "crates/qa-med-core",
     "crates/qa-med-renderer",
     "crates/qa-med-iced",
+    "crates/qa-mini-agent",
     "crates/quickdicom",
 ]
 default-members = [
     "crates/qa-med-core",
     "crates/qa-med-renderer",
+    "crates/qa-mini-agent",
     "crates/quickdicom",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 authors = ["hahaliangchen <https://github.com/hahaliangchen>"]
 license = "Apache-2.0"

@@ -1,0 +1,19 @@
+[package]
+name = "qa-mini-agent"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Lightweight embeddable Mini QuickAgent engine for vertical Rust apps (in-process domain tools, built-in company DeepSeek / Ollama / OpenAI presets, multimodal vision, zero shell bloat)"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+tempfile = "3"
