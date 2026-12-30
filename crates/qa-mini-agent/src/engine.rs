@@ -67,6 +67,8 @@ pub struct ChatMessage {
     pub tools: Vec<ToolTrace>,
     #[serde(default)]
     pub attachments: Vec<String>,
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +203,7 @@ pub async fn run_agent_turn_with_attachments(
 
     for _round in 0..MAX_TOOL_ROUNDS {
         if cancel.load(Ordering::Acquire) {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             return Ok(AgentTurnOutcome {
                 assistant_message: ChatMessage {
                     role: ChatRole::Assistant,
@@ -208,10 +211,11 @@ pub async fn run_agent_turn_with_attachments(
                     reasoning: None,
                     tools: traces,
                     attachments: Vec::new(),
+                    elapsed_ms: Some(elapsed_ms),
                 },
                 mutated_state: mutated_any,
                 cancelled: true,
-                elapsed_ms: started.elapsed().as_millis() as u64,
+                elapsed_ms,
             });
         }
 
@@ -267,6 +271,7 @@ pub async fn run_agent_turn_with_attachments(
             .unwrap_or_default();
 
         if tool_calls.is_empty() {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             return Ok(AgentTurnOutcome {
                 assistant_message: ChatMessage {
                     role: ChatRole::Assistant,
@@ -278,10 +283,11 @@ pub async fn run_agent_turn_with_attachments(
                     reasoning: (!all_reasoning.is_empty()).then(|| all_reasoning.join("\n\n")),
                     tools: traces,
                     attachments: Vec::new(),
+                    elapsed_ms: Some(elapsed_ms),
                 },
                 mutated_state: mutated_any,
                 cancelled: false,
-                elapsed_ms: started.elapsed().as_millis() as u64,
+                elapsed_ms,
             });
         }
 
@@ -366,6 +372,7 @@ pub async fn run_agent_turn_with_attachments(
         }
     }
 
+    let elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(AgentTurnOutcome {
         assistant_message: ChatMessage {
             role: ChatRole::Assistant,
@@ -373,10 +380,11 @@ pub async fn run_agent_turn_with_attachments(
             reasoning: (!all_reasoning.is_empty()).then(|| all_reasoning.join("\n\n")),
             tools: traces,
             attachments: Vec::new(),
+            elapsed_ms: Some(elapsed_ms),
         },
         mutated_state: mutated_any,
         cancelled: false,
-        elapsed_ms: started.elapsed().as_millis() as u64,
+        elapsed_ms,
     })
 }
 

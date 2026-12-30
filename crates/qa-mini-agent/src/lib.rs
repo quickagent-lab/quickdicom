@@ -10,6 +10,7 @@
 pub mod attachment;
 pub mod config;
 pub mod engine;
+pub mod sessions;
 
 pub use attachment::{
     AttachmentKind, ChatAttachment, display_clean_path, extract_docx_text, has_dicom_magic,
@@ -22,4 +23,8 @@ pub use config::{
 pub use engine::{
     AgentTurnOutcome, ChatMessage, ChatRole, MiniAgentDomain, ToolOutput, ToolTrace,
     fetch_available_models, run_agent_turn, run_agent_turn_with_attachments, test_model_connection,
+};
+pub use sessions::{
+    ChatSession, ChatSessionStore, chat_sessions_path, compact_relative_time, derive_session_title,
+    load_chat_sessions, save_chat_sessions,
 };

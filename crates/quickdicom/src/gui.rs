@@ -6,15 +6,18 @@
 //!   (`临床珊瑚` / `翡翠显微` / `冰蓝经典`), bottom 6-layer interactive chips, Exploded View & Slice Plane
 //! - Right (`328px`): Unified 3-Tab Smart Inspector Drawer (`病灶检出` | `解剖分层` | `AI 助手`)
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, anyhow};
-use iced::mouse;
 use iced::widget::canvas::{self, Action as CanvasAction, Canvas, Event as CanvasEvent, Frame, Geometry};
-use iced::widget::{button, column, container, image, row, slider, space, stack, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Task, Theme};
+use iced::widget::{button, column, container, image, row, slider, space, stack, text, text_editor};
+use iced::{
+    Alignment, Background, Border, Color, Element, Event, Length, Point, Rectangle, Renderer, Task,
+    Theme, mouse, window,
+};
 use qa_3d_core::StandardView;
 use qa_med_core::anatomy::{
     AnatomyAnalysis, AnatomyLayer, DetectedNodule, analyze_thorax_anatomy, overlay_2d_slice_hud,
@@ -29,22 +32,26 @@ use qa_med_core::workspace::MedicalWorkspace;
 use qa_med_iced::{VolumeViewportEvent, VolumeViewportWidget, volume_3d_view};
 use qa_med_renderer::{AnatomyColorPalette, VolumeRenderParams, VolumeVisualMode};
 use qa_mini_agent::{
-    AgentTurnOutcome, AttachmentKind, ChatAttachment, ChatMessage, ChatRole, MiniModelConfig,
-    ModelPresetKind, fetch_available_models, import_deepseek_from_quickagent,
-    load_attachment_from_path, load_model_config, run_agent_turn_with_attachments,
-    save_model_config, test_model_connection,
+    AgentTurnOutcome, AttachmentKind, ChatAttachment, ChatMessage, ChatRole, ChatSessionStore,
+    MiniModelConfig, ModelPresetKind, fetch_available_models, import_deepseek_from_quickagent,
+    load_attachment_from_path, load_chat_sessions, load_model_config,
+    run_agent_turn_with_attachments, save_chat_sessions, save_model_config, test_model_connection,
 };
 use serde_json::json;
 
 use crate::domain_agent::MedicalMiniDomain;
-use crate::gui_ai::{MiniAiUiState, icon_pill_btn, view_model_settings_modal};
+use crate::gui_ai::{AiSessionScope, MiniAiUiState, icon_pill_btn, view_model_settings_modal};
 use crate::gui_panels::{
     BG_CANVAS, BG_CARD, BG_CONTROL, BG_RAIL, EMERALD, EMERALD_SOFT, FG_MUTED, FG_PRIMARY,
-    view_right_inspector_drawer,
+    view_right_drawer_resizer, view_right_inspector_drawer,
 };
 use crate::report_export::{export_clinical_html_report, open_in_default_browser};
 
 const APP_ID: &str = "quickdicom";
+const DEFAULT_RIGHT_DRAWER_WIDTH: f32 = 368.0;
+const WIDE_RIGHT_DRAWER_WIDTH: f32 = 540.0;
+const MIN_RIGHT_DRAWER_WIDTH: f32 = 300.0;
+const MAX_RIGHT_DRAWER_WIDTH: f32 = 780.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
@@ -73,9 +80,17 @@ pub enum Msg {
     SetWindowPreset(&'static str),
     ResetActiveViewport,
     Undo,
-    // Right Unified Inspector Drawer
+    // Right Unified Inspector Drawer & Resizable Splitter
     SelectInspectorTab(InspectorTab),
     ApplyLayerQuickPreset(LayerQuickPreset),
+    WindowResized(f32),
+    HoverRightResizer(bool),
+    StartRightDrawerResize,
+    RightDrawerDragMove(f32),
+    EndRightDrawerResize,
+    ResetRightDrawerWidth,
+    ToggleRightDrawerWide,
+    CopyText(String, String),
     // Anatomy Layers, Palettes & Nodules
     SelectNodule(usize),
     RefocusSelectedNodule,
@@ -112,8 +127,8 @@ pub enum Msg {
     ToggleOrtho,
     Reset3dView,
     ExportStl,
-    // Embedded Mini QuickAgent
-    AiInputChanged(String),
+    // Embedded Mini QuickAgent (Multi-session + Rich Markdown + Composer)
+    AiEditorAction(text_editor::Action),
     AiSendInput,
     AiSendPrompt(String),
     AiPickFiles,
@@ -121,7 +136,14 @@ pub enum Msg {
     AiFilesPicked(Vec<PathBuf>),
     AiRemoveAttachment(usize),
     AiStop,
-    AiClearChat,
+    AiToggleSessions,
+    AiSessionQueryChanged(String),
+    AiSessionScopeChanged(AiSessionScope),
+    AiNewSession,
+    AiSelectSession(String),
+    AiTogglePinSession(String),
+    AiDeleteSession(String),
+    AiToggleProcess(usize),
     AiTurnFinished(Result<AgentTurnOutcome, String>),
     // Model Settings Modal
     ToggleModelSettings,
@@ -330,6 +352,10 @@ struct ViewerApp {
     crosshair_hu: Option<f32>,
     three_column_mode: bool,
     inspector_tab: InspectorTab,
+    window_width: f32,
+    right_drawer_width: f32,
+    resizing_right_drawer: bool,
+    hovered_right_resizer: bool,
     params_3d: VolumeRenderParams,
     revision_3d: u64,
     status: String,
@@ -342,9 +368,15 @@ struct ViewerApp {
     fetching_models: bool,
     fetched_models: Vec<String>,
     conn_status: Option<(bool, String)>,
-    ai_messages: Vec<ChatMessage>,
+    ai_sessions: ChatSessionStore,
+    ai_sessions_open: bool,
+    ai_session_query: String,
+    ai_session_scope: AiSessionScope,
+    ai_expanded_processes: HashSet<usize>,
     ai_attachments: Vec<ChatAttachment>,
+    ai_editor: text_editor::Content,
     ai_input: String,
+    ai_copy_toast: Option<String>,
     ai_running: bool,
     ai_cancel: Option<Arc<AtomicBool>>,
 }
@@ -367,6 +399,7 @@ impl ViewerApp {
             "96 层高精胸部 CT 演示体模（4× MSAA 临床珊瑚色板）".to_string()
         };
         let ai_config = load_model_config(APP_ID);
+        let ai_sessions = load_chat_sessions(APP_ID);
         let sidecar_model_summary = discover_sidecar_models().summary_cn();
         let mut app = Self {
             snapshot: workspace.snapshot(),
@@ -388,6 +421,10 @@ impl ViewerApp {
             crosshair_hu: None,
             three_column_mode: true,
             inspector_tab: InspectorTab::Findings,
+            window_width: 1440.0,
+            right_drawer_width: DEFAULT_RIGHT_DRAWER_WIDTH,
+            resizing_right_drawer: false,
+            hovered_right_resizer: false,
             params_3d: VolumeRenderParams::default(),
             revision_3d: 1,
             status: label,
@@ -400,9 +437,15 @@ impl ViewerApp {
             fetching_models: false,
             fetched_models: Vec::new(),
             conn_status: None,
-            ai_messages: Vec::new(),
+            ai_sessions,
+            ai_sessions_open: false,
+            ai_session_query: String::new(),
+            ai_session_scope: AiSessionScope::All,
+            ai_expanded_processes: HashSet::new(),
             ai_attachments: Vec::new(),
+            ai_editor: text_editor::Content::new(),
             ai_input: String::new(),
+            ai_copy_toast: None,
             ai_running: false,
             ai_cancel: None,
         };
@@ -692,9 +735,51 @@ impl ViewerApp {
                     self.sync_from_workspace();
                 }
             }
-            // ── Right Drawer & Layer Presets ───────────────────────────────
+            // ── Right Drawer, Splitter & Layer Presets ─────────────────────
             Msg::SelectInspectorTab(tab) => {
                 self.inspector_tab = tab;
+            }
+            Msg::WindowResized(w) => {
+                if w > 320.0 {
+                    self.window_width = w;
+                    let max_w = (w * 0.62).clamp(420.0, MAX_RIGHT_DRAWER_WIDTH);
+                    self.right_drawer_width = self
+                        .right_drawer_width
+                        .clamp(MIN_RIGHT_DRAWER_WIDTH, max_w);
+                }
+            }
+            Msg::HoverRightResizer(hovered) => {
+                self.hovered_right_resizer = hovered;
+            }
+            Msg::StartRightDrawerResize => {
+                self.resizing_right_drawer = true;
+            }
+            Msg::RightDrawerDragMove(cursor_x) => {
+                if self.resizing_right_drawer {
+                    let max_w = (self.window_width * 0.62).clamp(420.0, MAX_RIGHT_DRAWER_WIDTH);
+                    self.right_drawer_width =
+                        (self.window_width - cursor_x).clamp(MIN_RIGHT_DRAWER_WIDTH, max_w);
+                }
+            }
+            Msg::EndRightDrawerResize => {
+                self.resizing_right_drawer = false;
+            }
+            Msg::ResetRightDrawerWidth => {
+                self.right_drawer_width = DEFAULT_RIGHT_DRAWER_WIDTH;
+                self.resizing_right_drawer = false;
+            }
+            Msg::ToggleRightDrawerWide => {
+                let max_w = (self.window_width * 0.62).clamp(420.0, MAX_RIGHT_DRAWER_WIDTH);
+                if self.right_drawer_width >= 480.0 {
+                    self.right_drawer_width = DEFAULT_RIGHT_DRAWER_WIDTH;
+                } else {
+                    self.right_drawer_width = WIDE_RIGHT_DRAWER_WIDTH.min(max_w);
+                }
+            }
+            Msg::CopyText(payload, toast) => {
+                self.ai_copy_toast = Some(toast.clone());
+                self.status = toast;
+                return iced::clipboard::write(payload);
             }
             Msg::ApplyLayerQuickPreset(preset) => {
                 match preset {
@@ -937,7 +1022,8 @@ impl ViewerApp {
                         })
                         .unwrap_or_else(|| "胸部薄层 CT".into());
                     let last_ai = self
-                        .ai_messages
+                        .ai_sessions
+                        .active_messages()
                         .iter()
                         .rev()
                         .find(|m| m.role == ChatRole::Assistant && !m.content.trim().is_empty())
@@ -1177,7 +1263,11 @@ impl ViewerApp {
                 }
             }
             // ── Embedded Mini QuickAgent ───────────────────────────────────
-            Msg::AiInputChanged(s) => self.ai_input = s,
+            Msg::AiEditorAction(action) => {
+                self.ai_editor.perform(action);
+                self.ai_input = self.ai_editor.text();
+                self.ai_copy_toast = None;
+            }
             Msg::AiPickFiles => {
                 return Task::perform(
                     async move {
@@ -1254,6 +1344,9 @@ impl ViewerApp {
                     };
                 }
                 self.ai_input.clear();
+                self.ai_editor = text_editor::Content::new();
+                self.ai_sessions_open = false;
+                self.ai_copy_toast = None;
                 let atts = std::mem::take(&mut self.ai_attachments);
                 return self.launch_ai_turn_with_attachments(prompt, atts);
             }
@@ -1262,6 +1355,8 @@ impl ViewerApp {
                     return Task::none();
                 }
                 self.inspector_tab = InspectorTab::Assistant;
+                self.ai_sessions_open = false;
+                self.ai_copy_toast = None;
                 let atts = std::mem::take(&mut self.ai_attachments);
                 return self.launch_ai_turn_with_attachments(prompt, atts);
             }
@@ -1270,18 +1365,64 @@ impl ViewerApp {
                     flag.store(true, Ordering::Release);
                 }
             }
-            Msg::AiClearChat => {
+            Msg::AiToggleSessions => {
+                self.ai_sessions_open = !self.ai_sessions_open;
+                self.ai_copy_toast = None;
+            }
+            Msg::AiSessionQueryChanged(q) => {
+                self.ai_session_query = q;
+            }
+            Msg::AiSessionScopeChanged(scope) => {
+                self.ai_session_scope = scope;
+            }
+            Msg::AiNewSession => {
                 if !self.ai_running {
-                    self.ai_messages.clear();
+                    let study_label = self.active_study_label();
+                    self.ai_sessions.start_new_session(study_label);
+                    let _ = save_chat_sessions(APP_ID, &self.ai_sessions);
+                    self.ai_sessions_open = false;
+                    self.ai_expanded_processes.clear();
                     self.ai_attachments.clear();
+                    self.ai_copy_toast = None;
+                    self.status = "已新建 AI 影像对话".into();
+                }
+            }
+            Msg::AiSelectSession(id) => {
+                if !self.ai_running && self.ai_sessions.select_session(&id) {
+                    let _ = save_chat_sessions(APP_ID, &self.ai_sessions);
+                    self.ai_sessions_open = false;
+                    self.ai_expanded_processes.clear();
+                    self.ai_copy_toast = None;
+                    if let Some(sess) = self.ai_sessions.active_session() {
+                        self.status = format!("已切换至历史会话：{}", sess.display_title());
+                    }
+                }
+            }
+            Msg::AiTogglePinSession(id) => {
+                self.ai_sessions.toggle_pin(&id);
+                let _ = save_chat_sessions(APP_ID, &self.ai_sessions);
+            }
+            Msg::AiDeleteSession(id) => {
+                if !self.ai_running {
+                    self.ai_sessions.delete_session(&id);
+                    let _ = save_chat_sessions(APP_ID, &self.ai_sessions);
+                    self.ai_expanded_processes.clear();
+                }
+            }
+            Msg::AiToggleProcess(idx) => {
+                if !self.ai_expanded_processes.remove(&idx) {
+                    self.ai_expanded_processes.insert(idx);
                 }
             }
             Msg::AiTurnFinished(res) => {
                 self.ai_running = false;
                 self.ai_cancel = None;
+                let study_label = self.active_study_label();
                 match res {
                     Ok(outcome) => {
-                        self.ai_messages.push(outcome.assistant_message);
+                        self.ai_sessions
+                            .push_message(outcome.assistant_message, study_label.as_deref());
+                        let _ = save_chat_sessions(APP_ID, &self.ai_sessions);
                         if outcome.mutated_state {
                             let prev_key = self.analyzed_vol_key;
                             self.sync_from_workspace();
@@ -1292,13 +1433,18 @@ impl ViewerApp {
                         self.status = format!("Mini QuickAgent 完成（{} ms）", outcome.elapsed_ms);
                     }
                     Err(err) => {
-                        self.ai_messages.push(ChatMessage {
-                            role: ChatRole::Assistant,
-                            content: err,
-                            reasoning: None,
-                            tools: Vec::new(),
-                            attachments: Vec::new(),
-                        });
+                        self.ai_sessions.push_message(
+                            ChatMessage {
+                                role: ChatRole::Assistant,
+                                content: err,
+                                reasoning: None,
+                                tools: Vec::new(),
+                                attachments: Vec::new(),
+                                elapsed_ms: None,
+                            },
+                            study_label.as_deref(),
+                        );
+                        let _ = save_chat_sessions(APP_ID, &self.ai_sessions);
                     }
                 }
             }
@@ -1442,6 +1588,55 @@ impl ViewerApp {
         Task::none()
     }
 
+    fn active_study_label(&self) -> Option<String> {
+        let s = self
+            .snapshot
+            .studies
+            .iter()
+            .find(|s| Some(s.study_uid.as_str()) == self.snapshot.active_study_uid.as_deref())
+            .or_else(|| self.snapshot.studies.first())?;
+        let label = if !s.study_description.trim().is_empty() {
+            s.study_description.trim().to_string()
+        } else if !s.patient_id.trim().is_empty() {
+            s.patient_id.trim().to_string()
+        } else {
+            s.study_uid.chars().take(24).collect()
+        };
+        Some(label)
+    }
+
+    fn build_ai_ui_state<'a>(&'a self, study_label: Option<&'a str>) -> MiniAiUiState<'a> {
+        let active_title = self
+            .ai_sessions
+            .active_session()
+            .map(|s| s.display_title())
+            .unwrap_or("新对话");
+        MiniAiUiState {
+            config: &self.ai_config,
+            draft_config: &self.draft_config,
+            sessions: &self.ai_sessions.sessions,
+            active_session_id: self.ai_sessions.active_session_id.as_deref(),
+            active_session_title: active_title,
+            sessions_open: self.ai_sessions_open,
+            session_query: &self.ai_session_query,
+            session_scope: self.ai_session_scope,
+            current_study_label: study_label,
+            messages: self.ai_sessions.active_messages(),
+            expanded_processes: &self.ai_expanded_processes,
+            pending_attachments: &self.ai_attachments,
+            editor: &self.ai_editor,
+            input: &self.ai_input,
+            running: self.ai_running,
+            drawer_width: self.right_drawer_width,
+            copy_toast: self.ai_copy_toast.as_deref(),
+            reveal_key: self.reveal_key,
+            testing_conn: self.testing_conn,
+            fetching_models: self.fetching_models,
+            fetched_models: &self.fetched_models,
+            conn_status: self.conn_status.as_ref(),
+        }
+    }
+
     fn launch_ai_turn(&mut self, prompt: String) -> Task<Msg> {
         self.launch_ai_turn_with_attachments(prompt, Vec::new())
     }
@@ -1451,15 +1646,21 @@ impl ViewerApp {
         prompt: String,
         attachments: Vec<ChatAttachment>,
     ) -> Task<Msg> {
-        let history = self.ai_messages.clone();
+        let history = self.ai_sessions.active_messages().to_vec();
         let att_labels: Vec<String> = attachments.iter().map(|a| a.chip_label()).collect();
-        self.ai_messages.push(ChatMessage {
-            role: ChatRole::User,
-            content: prompt.clone(),
-            reasoning: None,
-            tools: Vec::new(),
-            attachments: att_labels,
-        });
+        let study_label = self.active_study_label();
+        self.ai_sessions.push_message(
+            ChatMessage {
+                role: ChatRole::User,
+                content: prompt.clone(),
+                reasoning: None,
+                tools: Vec::new(),
+                attachments: att_labels,
+                elapsed_ms: None,
+            },
+            study_label.as_deref(),
+        );
+        let _ = save_chat_sessions(APP_ID, &self.ai_sessions);
         let cancel = Arc::new(AtomicBool::new(false));
         self.ai_cancel = Some(Arc::clone(&cancel));
         self.ai_running = true;
@@ -1979,22 +2180,30 @@ impl ViewerApp {
                 ..Default::default()
             });
 
-        let ai_ui = MiniAiUiState {
-            config: &self.ai_config,
-            draft_config: &self.draft_config,
-            messages: &self.ai_messages,
-            pending_attachments: &self.ai_attachments,
-            input: &self.ai_input,
-            running: self.ai_running,
-            reveal_key: self.reveal_key,
-            testing_conn: self.testing_conn,
-            fetching_models: self.fetching_models,
-            fetched_models: &self.fetched_models,
-            conn_status: self.conn_status.as_ref(),
-        };
+        let active_study = self
+            .snapshot
+            .studies
+            .iter()
+            .find(|s| Some(s.study_uid.as_str()) == self.snapshot.active_study_uid.as_deref())
+            .or_else(|| self.snapshot.studies.first())
+            .map(|s| {
+                if !s.study_description.trim().is_empty() {
+                    s.study_description.as_str()
+                } else if !s.patient_id.trim().is_empty() {
+                    s.patient_id.as_str()
+                } else {
+                    s.study_uid.as_str()
+                }
+            });
+
+        let ai_ui = self.build_ai_ui_state(active_study);
+
+        let right_resizer =
+            view_right_drawer_resizer(self.resizing_right_drawer, self.hovered_right_resizer);
 
         let right_drawer = view_right_inspector_drawer(
             self.inspector_tab,
+            self.right_drawer_width,
             &self.nodules,
             self.selected_nodule,
             self.nodule_zoom_handle.as_ref(),
@@ -2007,24 +2216,36 @@ impl ViewerApp {
         );
 
         let main_stage: Element<'_, Msg> = if self.three_column_mode {
-            row![self.view_left_mpr_strip(), self.view_3d_stage(), right_drawer]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+            row![
+                self.view_left_mpr_strip(),
+                self.view_3d_stage(),
+                right_resizer,
+                right_drawer,
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
         } else {
             row![
                 column![
-                    row![self.view_2d_cell(0, "横断面 · AXIAL"), self.view_2d_cell(1, "冠状面 · CORONAL")]
-                        .spacing(6)
-                        .height(Length::Fill),
-                    row![self.view_2d_cell(2, "矢状面 · SAGITTAL"), self.view_3d_stage()]
-                        .spacing(6)
-                        .height(Length::Fill),
+                    row![
+                        self.view_2d_cell(0, "横断面 · AXIAL"),
+                        self.view_2d_cell(1, "冠状面 · CORONAL")
+                    ]
+                    .spacing(6)
+                    .height(Length::Fill),
+                    row![
+                        self.view_2d_cell(2, "矢状面 · SAGITTAL"),
+                        self.view_3d_stage()
+                    ]
+                    .spacing(6)
+                    .height(Length::Fill),
                 ]
                 .spacing(6)
                 .padding(6)
                 .width(Length::Fill)
                 .height(Length::Fill),
+                right_resizer,
                 right_drawer,
             ]
             .width(Length::Fill)
@@ -2037,19 +2258,7 @@ impl ViewerApp {
             .height(Length::Fill);
 
         if self.show_model_settings {
-            let modal_state = MiniAiUiState {
-                config: &self.ai_config,
-                draft_config: &self.draft_config,
-                messages: &self.ai_messages,
-                pending_attachments: &self.ai_attachments,
-                input: &self.ai_input,
-                running: self.ai_running,
-                reveal_key: self.reveal_key,
-                testing_conn: self.testing_conn,
-                fetching_models: self.fetching_models,
-                fetched_models: &self.fetched_models,
-                conn_status: self.conn_status.as_ref(),
-            };
+            let modal_state = self.build_ai_ui_state(active_study);
             stack![main_layout, view_model_settings_modal(modal_state)]
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -2059,23 +2268,38 @@ impl ViewerApp {
         }
     }
     fn subscription(&self) -> iced::Subscription<Msg> {
+        let mut subs = vec![iced::event::listen_with(|event, _status, _id| match event {
+            Event::Window(window::Event::Resized(size)) => Some(Msg::WindowResized(size.width)),
+            _ => None,
+        })];
+        if self.resizing_right_drawer {
+            subs.push(iced::event::listen_with(|event, _status, _id| match event {
+                Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    Some(Msg::RightDrawerDragMove(position.x))
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                | Event::Window(window::Event::Unfocused) => Some(Msg::EndRightDrawerResize),
+                _ => None,
+            }));
+        }
         if self.breath_anim
             || self.auto_spin
             || self.params_3d.visual_mode == VolumeVisualMode::Nebula
         {
-            iced::time::every(std::time::Duration::from_millis(33)).map(|_| Msg::AnimTick)
-        } else {
-            iced::Subscription::none()
+            subs.push(
+                iced::time::every(std::time::Duration::from_millis(33)).map(|_| Msg::AnimTick),
+            );
         }
+        iced::Subscription::batch(subs)
     }
 }
 
 #[cfg(target_os = "windows")]
-const PLATFORM_UI_FONT: iced::Font = iced::Font::with_name("Microsoft YaHei UI");
+pub(crate) const PLATFORM_UI_FONT: iced::Font = iced::Font::with_name("Microsoft YaHei UI");
 #[cfg(target_os = "macos")]
-const PLATFORM_UI_FONT: iced::Font = iced::Font::with_name("PingFang SC");
+pub(crate) const PLATFORM_UI_FONT: iced::Font = iced::Font::with_name("PingFang SC");
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-const PLATFORM_UI_FONT: iced::Font = iced::Font::DEFAULT;
+pub(crate) const PLATFORM_UI_FONT: iced::Font = iced::Font::DEFAULT;
 
 pub fn run_viewer(input: Option<&str>) -> Result<()> {
     let input_owned = input.map(str::to_owned);
@@ -2125,38 +2349,80 @@ pub fn capture_headless_ui_screenshot(
             app.params_3d.visual_mode = VolumeVisualMode::Nebula;
             app.params_3d.anim_time = 0.4;
         }
-        "assistant" | "agent" | "ai" => {
+        "assistant" | "agent" | "ai" | "history" => {
+            let show_history = tab.trim().eq_ignore_ascii_case("history");
             app.inspector_tab = InspectorTab::Assistant;
-            // Populate a realistic in-session Mini QuickAgent turn reflecting the live loaded study
+            app.right_drawer_width = 430.0;
+            app.ai_sessions = ChatSessionStore::default();
+            let study_lbl = app.active_study_label();
+
+            // Seed a prior historical session so History count & switcher look authentic
+            let old_id = app.ai_sessions.start_new_session(Some("Thorax HRCT Demo".into()));
+            app.ai_sessions.push_message(
+                ChatMessage {
+                    role: ChatRole::User,
+                    content: "切到肺窗并导出骨骼 STL 模型".into(),
+                    reasoning: None,
+                    tools: Vec::new(),
+                    attachments: Vec::new(),
+                    elapsed_ms: None,
+                },
+                Some("Thorax HRCT Demo"),
+            );
+            app.ai_sessions.push_message(
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: "已切换至 **肺窗** (`W 1500 / L -600`) 并导出 `quickdicom_bone.stl`。".into(),
+                    reasoning: None,
+                    tools: Vec::new(),
+                    attachments: Vec::new(),
+                    elapsed_ms: Some(1180),
+                },
+                Some("Thorax HRCT Demo"),
+            );
+            app.ai_sessions.toggle_pin(&old_id);
+
+            // Seed active rich-Markdown clinical conversation
+            app.ai_sessions.start_new_session(study_lbl.clone());
             let n0_desc = app
                 .nodules
                 .first()
                 .map(|n| {
                     format!(
-                        "{}（{}，等效直径 {:.1} mm，体积 {:.1} mm³，均值 {:.0} HU）",
+                        "`{}`（{}，等效直径 **{:.1} mm**，体积 `{:.1} mm³`，均值 `{:.0} HU`）",
                         n.id, n.lobe, n.diameter_mm, n.volume_mm3, n.mean_hu
                     )
                 })
                 .unwrap_or_else(|| "当前序列肺部结构".to_string());
-            app.ai_messages = vec![
+            app.ai_sessions.push_message(
                 ChatMessage {
                     role: ChatRole::User,
                     content: "去 /data 目录找到 0068 病例自动打开，对照我传的去年 CT 报告对比最大结节".to_string(),
                     reasoning: None,
                     tools: Vec::new(),
                     attachments: vec!["[文] 2025_年度体检CT报告.docx".to_string()],
+                    elapsed_ms: None,
                 },
+                study_lbl.as_deref(),
+            );
+            app.ai_sessions.push_message(
                 ChatMessage {
                     role: ChatRole::Assistant,
                     content: format!(
-                        "已在目录中定位 `LIDC-IDRI-0068`（261 层薄层 CT）并在工作台自动打开，肺窗十字准星已锁定 {n0_desc}。\n\n\
-                        【与既往 Word 报告对照】\n\
-                        1. 去年报告记录右肺上叶结节约 8.9 mm，本次实测 9.7 mm（增大约 0.8 mm，实性边界清）。\n\
-                        2. 全肺共检出 {} 处结节，双肺血管树走形自然。\n\
-                        3. 建议结合临床进一步随访（仅作辅助参考，最终诊断以临床医师为准）。",
+                        "### 1. 病灶定位与核心指标\n\
+                        已自动加载 `LIDC-IDRI-0068`（261 层薄层 CT），十字准星已锁定 {n0_desc}。\n\n\
+                        | 病灶 | 肺叶位置 | 直径 | 密度特征 |\n\
+                        | --- | --- | --- | --- |\n\
+                        | `N01` | **左肺上叶** | **9.3 mm** | 实性 (`-41 HU`) |\n\
+                        | `N02` | 右肺中叶 | 7.8 mm | 实性 (`-40 HU`) |\n\n\
+                        ---\n\n\
+                        ### 2. 与既往 Word 报告对照\n\
+                        - **变化趋势**：去年体检报告记录约 `8.9 mm`，本次实测 **9.3 mm**（变化 `+0.4 mm`，边界清晰）。\n\
+                        - **全肺检出**：共检出 **{} 处** 候选结节，双肺血管树走形自然。\n\n\
+                        > 仅作辅助影像量化参考，最终临床诊断与随访策略请以主治医师为准。",
                         app.nodules.len()
                     ),
-                    reasoning: None,
+                    reasoning: Some("先读取 Word 报告中的既往直径记录，再调用 dicom_probe_hu 核对当前 3D 体积与均值 HU。".into()),
                     tools: vec![
                         ToolTrace {
                             name: "dicom_browse_folder".into(),
@@ -2173,13 +2439,16 @@ pub fn capture_headless_ui_screenshot(
                         ToolTrace {
                             name: "dicom_probe_hu".into(),
                             args_preview: "focus=N01".into(),
-                            result_preview: "mean -39 HU, max 72 HU".into(),
+                            result_preview: "mean -41 HU, max 34 HU".into(),
                             ok: true,
                         },
                     ],
                     attachments: Vec::new(),
+                    elapsed_ms: Some(2350),
                 },
-            ];
+                study_lbl.as_deref(),
+            );
+            app.ai_sessions_open = show_history;
         }
         "settings" | "model" => {
             app.inspector_tab = InspectorTab::Assistant;

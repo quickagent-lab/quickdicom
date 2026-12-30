@@ -7,6 +7,8 @@ pub mod gui;
 #[cfg(feature = "gui")]
 pub mod gui_ai;
 #[cfg(feature = "gui")]
+pub mod gui_markdown;
+#[cfg(feature = "gui")]
 pub mod gui_panels;
 #[cfg(feature = "gui")]
 pub mod report_export;

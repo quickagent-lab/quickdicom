@@ -3,7 +3,8 @@
 //! Unified 3-tab right drawer (`病灶检出` | `解剖分层` | `AI 助手`), completely replacing
 //! legacy navy/amber sidebars with QuickAgent Lab's original graphite + emerald design language.
 
-use iced::widget::{button, column, container, image, row, scrollable, slider, space, text};
+use iced::mouse;
+use iced::widget::{button, column, container, image, mouse_area, row, scrollable, slider, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use qa_med_core::anatomy::{AnatomyLayer, DetectedNodule, LayerControls};
 use qa_med_renderer::AnatomyColorPalette;
@@ -21,11 +22,65 @@ pub const EMERALD_SOFT: Color = Color::from_rgb(110.0 / 255.0, 231.0 / 255.0, 18
 pub const FG_PRIMARY: Color = Color::from_rgb(241.0 / 255.0, 244.0 / 255.0, 248.0 / 255.0);
 pub const FG_MUTED: Color = Color::from_rgb(142.0 / 255.0, 150.0 / 255.0, 164.0 / 255.0);
 
+/// Pure-Paper horizontal drag splitter matching QuickAgent's `panel_resizer`.
+/// Drag to resize right inspector / AI chat width; double-click to reset to default width.
+pub fn view_right_drawer_resizer<'a>(active: bool, hovered: bool) -> Element<'a, Msg> {
+    let pill_color = if active {
+        Color::from_rgba8(0x29, 0xBE, 0x8F, 0.90)
+    } else if hovered {
+        Color::from_rgba8(0x29, 0xBE, 0x8F, 0.55)
+    } else {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+    };
+    let handle_pill = container(space())
+        .width(Length::Fixed(if active {
+            3.5
+        } else if hovered {
+            3.0
+        } else {
+            2.0
+        }))
+        .height(Length::Fixed(if active {
+            96.0
+        } else if hovered {
+            64.0
+        } else {
+            36.0
+        }))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(pill_color)),
+            border: Border {
+                radius: 999.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+    mouse_area(
+        container(handle_pill)
+            .width(Length::Fixed(6.0))
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(|_| container::Style {
+                background: Some(Background::Color(BG_CANVAS)),
+                ..Default::default()
+            }),
+    )
+    .interaction(mouse::Interaction::ResizingHorizontally)
+    .on_press(Msg::StartRightDrawerResize)
+    .on_double_click(Msg::ResetRightDrawerWidth)
+    .on_enter(Msg::HoverRightResizer(true))
+    .on_exit(Msg::HoverRightResizer(false))
+    .into()
+}
+
 /// Unified right-side Smart Inspector Drawer switching cleanly between
 /// `病灶检出` (Findings + Closeup), `解剖分层` (6-Layer Opacity + Focus Presets), and `AI 助手` (Mini QuickAgent).
 #[allow(clippy::too_many_arguments)]
 pub fn view_right_inspector_drawer<'a>(
     active_tab: InspectorTab,
+    drawer_width: f32,
     nodules: &'a [DetectedNodule],
     selected_nodule: Option<usize>,
     nodule_zoom: Option<&'a image::Handle>,
@@ -103,7 +158,7 @@ pub fn view_right_inspector_drawer<'a>(
             .width(Length::Fill)
             .height(Length::Fill),
     )
-    .width(Length::Fixed(328.0))
+    .width(Length::Fixed(drawer_width))
     .height(Length::Fill)
     .style(|_| container::Style {
         background: Some(Background::Color(BG_RAIL)),
