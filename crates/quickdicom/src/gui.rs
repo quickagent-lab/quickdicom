@@ -20,8 +20,8 @@ use iced::{
 };
 use qa_3d_core::StandardView;
 use qa_med_core::anatomy::{
-    AnatomyAnalysis, AnatomyLayer, DetectedNodule, analyze_thorax_anatomy, overlay_2d_slice_hud,
-    pick_surface_ray, render_nodule_zoom_rgba,
+    AnatomyAnalysis, AnatomyLayer, BodyRegion, DetectedNodule, analyze_thorax_anatomy,
+    overlay_2d_slice_hud, pick_surface_ray, render_nodule_zoom_rgba,
 };
 use qa_med_core::anatomy_mesh::{AnatomyMeshSet, extract_anatomy_meshes};
 use qa_med_core::isosurface::{IsosurfaceOptions, IsosurfacePreset, export_volume_mesh};
@@ -44,6 +44,10 @@ use crate::gui_ai::{AiSessionScope, MiniAiUiState, icon_pill_btn, view_model_set
 use crate::gui_panels::{
     BG_CANVAS, BG_CARD, BG_CONTROL, BG_RAIL, EMERALD, EMERALD_SOFT, FG_MUTED, FG_PRIMARY,
     view_right_drawer_resizer, view_right_inspector_drawer,
+};
+use crate::office_export::{
+    export_clinical_docx_report, export_clinical_pptx_report, export_clinical_xlsx_report,
+    open_with_system_app,
 };
 use crate::report_export::{export_clinical_html_report, open_in_default_browser};
 
@@ -98,6 +102,11 @@ pub enum Msg {
     SetLayerOpacity(usize, f32),
     ToggleLayerVisible(usize),
     ToggleSoloLayer(usize),
+    ToggleLayerGroupExpand(usize),
+    ToggleAllLayerGroups,
+    SetPartScale(u8, f32),
+    TogglePartVisible(u8),
+    ToggleSoloPart(u8, usize),
     ShowAllLayers,
     PickNiftiMask,
     NiftiMaskPicked(Option<PathBuf>),
@@ -113,6 +122,9 @@ pub enum Msg {
     Toggle3dCrosshair,
     ToggleCallouts,
     Toggle2dZoom(usize),
+    ExportDocxReport,
+    ExportXlsxReport,
+    ExportPptxReport,
     ExportHtmlReport,
     GenerateAiReport,
     // 2D / MPR interactive viewport
@@ -352,6 +364,7 @@ struct ViewerApp {
     crosshair_hu: Option<f32>,
     three_column_mode: bool,
     inspector_tab: InspectorTab,
+    expanded_layer_groups: HashSet<usize>,
     window_width: f32,
     right_drawer_width: f32,
     resizing_right_drawer: bool,
@@ -421,6 +434,7 @@ impl ViewerApp {
             crosshair_hu: None,
             three_column_mode: true,
             inspector_tab: InspectorTab::Findings,
+            expanded_layer_groups: [0usize, 4usize].into_iter().collect(),
             window_width: 1440.0,
             right_drawer_width: DEFAULT_RIGHT_DRAWER_WIDTH,
             resizing_right_drawer: false,
@@ -475,6 +489,15 @@ impl ViewerApp {
         );
         let analysis = analyze_thorax_anatomy(vol);
         let meshes = extract_anatomy_meshes(vol, &analysis);
+        let mut scales = [1.0f32; 64];
+        for p in &analysis.parts {
+            if (p.part_id as usize) < 64 && p.default_opacity <= 0.01 {
+                scales[p.part_id as usize] = 0.0;
+            }
+        }
+        self.params_3d.part_scales = scales;
+        self.params_3d.solo_layer = None;
+        self.params_3d.solo_part = None;
         self.analyzed_vol_key = key;
         self.nodules = Arc::new(analysis.nodules.clone());
         self.last_analysis = Some(Arc::new(analysis));
@@ -782,6 +805,9 @@ impl ViewerApp {
                 return iced::clipboard::write(payload);
             }
             Msg::ApplyLayerQuickPreset(preset) => {
+                self.params_3d.solo_layer = None;
+                self.params_3d.solo_part = None;
+                self.params_3d.part_scales = [1.0; 64];
                 match preset {
                     LayerQuickPreset::FullThorax => {
                         self.params_3d.layers.show_all();
@@ -827,6 +853,7 @@ impl ViewerApp {
             Msg::SetLayerOpacity(idx, val) => {
                 if idx < 6 {
                     self.params_3d.solo_layer = None;
+                    self.params_3d.solo_part = None;
                     self.params_3d.layers.opacity[idx] = val;
                     if val > 0.01 {
                         self.params_3d.layers.visible[idx] = true;
@@ -837,12 +864,14 @@ impl ViewerApp {
             Msg::ToggleLayerVisible(idx) => {
                 if idx < 6 {
                     self.params_3d.solo_layer = None;
+                    self.params_3d.solo_part = None;
                     self.params_3d.layers.visible[idx] = !self.params_3d.layers.visible[idx];
                     self.revision_3d = self.revision_3d.wrapping_add(1);
                 }
             }
             Msg::ToggleSoloLayer(idx) => {
                 if idx < 6 {
+                    self.params_3d.solo_part = None;
                     if self.params_3d.solo_layer == Some(idx) {
                         self.params_3d.solo_layer = None;
                         self.params_3d.camera.distance = 1.72;
@@ -858,8 +887,58 @@ impl ViewerApp {
                     self.revision_3d = self.revision_3d.wrapping_add(1);
                 }
             }
+            Msg::ToggleLayerGroupExpand(idx) => {
+                if !self.expanded_layer_groups.remove(&idx) {
+                    self.expanded_layer_groups.insert(idx);
+                }
+            }
+            Msg::ToggleAllLayerGroups => {
+                if self.expanded_layer_groups.len() >= 5 {
+                    self.expanded_layer_groups.clear();
+                } else {
+                    self.expanded_layer_groups = (0..6).collect();
+                }
+            }
+            Msg::SetPartScale(pid, val) => {
+                if (pid as usize) < 64 {
+                    self.params_3d.solo_part = None;
+                    self.params_3d.part_scales[pid as usize] = val.clamp(0.0, 1.0);
+                    self.revision_3d = self.revision_3d.wrapping_add(1);
+                }
+            }
+            Msg::TogglePartVisible(pid) => {
+                if (pid as usize) < 64 {
+                    self.params_3d.solo_part = None;
+                    let cur = self.params_3d.part_scales[pid as usize];
+                    self.params_3d.part_scales[pid as usize] = if cur > 0.01 { 0.0 } else { 1.0 };
+                    self.revision_3d = self.revision_3d.wrapping_add(1);
+                }
+            }
+            Msg::ToggleSoloPart(pid, group_idx) => {
+                if (pid as usize) < 64 && group_idx < 6 {
+                    self.params_3d.solo_layer = None;
+                    if self.params_3d.solo_part == Some((pid, group_idx)) {
+                        self.params_3d.solo_part = None;
+                        self.params_3d.camera.distance = 1.72;
+                        self.status = "已取消分部独显，恢复全部结构".into();
+                    } else {
+                        self.params_3d.solo_part = Some((pid, group_idx));
+                        self.params_3d.camera.distance = 1.48;
+                        let part_name = self
+                            .last_analysis
+                            .as_ref()
+                            .and_then(|a| a.parts.iter().find(|p| p.part_id == pid))
+                            .map(|p| p.name_cn.as_str())
+                            .unwrap_or("细分器官");
+                        self.status = format!("分部独显：{part_name}（再次点击名称恢复）");
+                    }
+                    self.revision_3d = self.revision_3d.wrapping_add(1);
+                }
+            }
             Msg::ShowAllLayers => {
                 self.params_3d.solo_layer = None;
+                self.params_3d.solo_part = None;
+                self.params_3d.part_scales = [1.0; 64];
                 self.params_3d.layers.show_all();
                 self.params_3d.explode_factor = 0.0;
                 self.params_3d.slice_clip = false;
@@ -1005,6 +1084,136 @@ impl ViewerApp {
                 }));
                 self.sync_from_workspace();
             }
+            Msg::ExportDocxReport => {
+                if let (Some((_, vol)), Some(meshes)) = (&self.volume, &self.anatomy_meshes) {
+                    let study_title = self
+                        .active_study_label()
+                        .unwrap_or_else(|| "胸部薄层 CT".into());
+                    let body_region = self
+                        .last_analysis
+                        .as_ref()
+                        .map(|a| a.body_region)
+                        .unwrap_or(BodyRegion::Thorax);
+                    let parts = self
+                        .last_analysis
+                        .as_ref()
+                        .map(|a| a.parts.as_slice())
+                        .unwrap_or(&[]);
+                    let last_ai = self
+                        .ai_sessions
+                        .active_messages()
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == ChatRole::Assistant && !m.content.trim().is_empty())
+                        .map(|m| m.content.as_str());
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let out_path = std::env::temp_dir().join(format!("QuickDICOM_诊断报告_{ts}.docx"));
+                    match export_clinical_docx_report(
+                        &out_path,
+                        &study_title,
+                        body_region,
+                        vol,
+                        meshes,
+                        parts,
+                        &self.nodules,
+                        self.selected_nodule,
+                        &self.params_3d,
+                        last_ai,
+                    ) {
+                        Ok(saved) => {
+                            open_with_system_app(&saved);
+                            self.status = format!("Word 诊断报告 (.docx) 已生成并打开：{}", saved.display());
+                        }
+                        Err(e) => self.status = format!("导出 Word 报告失败：{e}"),
+                    }
+                }
+            }
+            Msg::ExportXlsxReport => {
+                if let Some((_, vol)) = &self.volume {
+                    let study_title = self
+                        .active_study_label()
+                        .unwrap_or_else(|| "胸部薄层 CT".into());
+                    let body_region = self
+                        .last_analysis
+                        .as_ref()
+                        .map(|a| a.body_region)
+                        .unwrap_or(BodyRegion::Thorax);
+                    let parts = self
+                        .last_analysis
+                        .as_ref()
+                        .map(|a| a.parts.as_slice())
+                        .unwrap_or(&[]);
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let out_path = std::env::temp_dir().join(format!("QuickDICOM_病灶定量表_{ts}.xlsx"));
+                    match export_clinical_xlsx_report(
+                        &out_path,
+                        &study_title,
+                        body_region,
+                        vol,
+                        parts,
+                        &self.nodules,
+                    ) {
+                        Ok(saved) => {
+                            open_with_system_app(&saved);
+                            self.status = format!("Excel 定量表 (.xlsx) 已导出：{}", saved.display());
+                        }
+                        Err(e) => self.status = format!("导出 Excel 失败：{e}"),
+                    }
+                }
+            }
+            Msg::ExportPptxReport => {
+                if let (Some((_, vol)), Some(meshes)) = (&self.volume, &self.anatomy_meshes) {
+                    let study_title = self
+                        .active_study_label()
+                        .unwrap_or_else(|| "胸部薄层 CT".into());
+                    let body_region = self
+                        .last_analysis
+                        .as_ref()
+                        .map(|a| a.body_region)
+                        .unwrap_or(BodyRegion::Thorax);
+                    let parts = self
+                        .last_analysis
+                        .as_ref()
+                        .map(|a| a.parts.as_slice())
+                        .unwrap_or(&[]);
+                    let last_ai = self
+                        .ai_sessions
+                        .active_messages()
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == ChatRole::Assistant && !m.content.trim().is_empty())
+                        .map(|m| m.content.as_str());
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let out_path = std::env::temp_dir().join(format!("QuickDICOM_MDT病例汇报_{ts}.pptx"));
+                    match export_clinical_pptx_report(
+                        &out_path,
+                        &study_title,
+                        body_region,
+                        vol,
+                        meshes,
+                        parts,
+                        &self.nodules,
+                        self.selected_nodule,
+                        &self.params_3d,
+                        last_ai,
+                    ) {
+                        Ok(saved) => {
+                            open_with_system_app(&saved);
+                            self.status = format!("PPT 病例汇报 (.pptx) 已生成并打开：{}", saved.display());
+                        }
+                        Err(e) => self.status = format!("导出 PPT 失败：{e}"),
+                    }
+                }
+            }
             Msg::ExportHtmlReport => {
                 if let (Some((_, vol)), Some(meshes)) = (&self.volume, &self.anatomy_meshes) {
                     let study_title = self
@@ -1059,12 +1268,13 @@ impl ViewerApp {
                     return Task::none();
                 }
                 self.inspector_tab = InspectorTab::Assistant;
+                self.ai_sessions_open = false;
                 let mut summary = String::from(
-                    "请基于当前胸部 CT 检出结果生成一份简洁、规范的中文《胸部 CT 辅助阅片所见记录》（仅作辅助参考，不替代医生临床诊断）：\n",
+                    "请基于当前 CT 影像与检出病灶数据，先撰写一份结构化中文《影像辅助诊断报告》（包含：一、检查所见；二、影像学印象；三、随访与临床建议；仅作辅助参考，不替代医生诊断），并立即调用 `dicom_export_report_docx` 工具将你撰写的完整报告正文打包导出为可编辑的 Word (.docx) 文件（嵌入 3D 重建图与重点病灶特写）：\n",
                 );
                 if self.nodules.is_empty() {
                     summary.push_str(
-                        "当前未检出明显孤立肺结节，请先调用 dicom_state 查看序列信息并总结。",
+                        "当前未检出明显孤立肺结节，请先调用 dicom_list_anatomy_parts 查看序列与动态解剖信息后总结并导出 Word 报告。",
                     );
                 } else {
                     for n in self.nodules.iter() {
@@ -1074,7 +1284,7 @@ impl ViewerApp {
                         ));
                     }
                     summary.push_str(
-                        "请按结节大小排序列出影像所见、密度特征（实性/钙化倾向）与常规随访建议。",
+                        "请将结构化正文传入 dicom_export_report_docx 的 narrative_markdown 参数，并在回复中用 Markdown 展示报告摘要及 .docx 保存路径。",
                     );
                 }
                 return self.launch_ai_turn(summary);
@@ -2087,8 +2297,10 @@ impl ViewerApp {
                 icon_pill_btn("临床三栏", Msg::SetThreeColumnMode(true), self.three_column_mode),
                 icon_pill_btn("2×2 四联", Msg::SetThreeColumnMode(false), !self.three_column_mode),
                 space::horizontal(),
-                icon_pill_btn("导出图文报告", Msg::ExportHtmlReport, false),
-                icon_pill_btn("⚙ 模型设置", Msg::ToggleModelSettings, self.show_model_settings),
+                icon_pill_btn("Word 报告", Msg::ExportDocxReport, false),
+                icon_pill_btn("Excel", Msg::ExportXlsxReport, false),
+                icon_pill_btn("PPT", Msg::ExportPptxReport, false),
+                icon_pill_btn("⚙ 模型", Msg::ToggleModelSettings, self.show_model_settings),
                 report_btn,
             ]
             .spacing(6)
@@ -2201,6 +2413,17 @@ impl ViewerApp {
         let right_resizer =
             view_right_drawer_resizer(self.resizing_right_drawer, self.hovered_right_resizer);
 
+        let body_region = self
+            .last_analysis
+            .as_ref()
+            .map(|a| a.body_region)
+            .unwrap_or(BodyRegion::Thorax);
+        let anatomy_parts = self
+            .last_analysis
+            .as_ref()
+            .map(|a| a.parts.as_slice())
+            .unwrap_or(&[]);
+
         let right_drawer = view_right_inspector_drawer(
             self.inspector_tab,
             self.right_drawer_width,
@@ -2209,6 +2432,11 @@ impl ViewerApp {
             self.nodule_zoom_handle.as_ref(),
             self.params_3d.layers,
             self.params_3d.solo_layer,
+            self.params_3d.solo_part,
+            body_region,
+            anatomy_parts,
+            &self.params_3d.part_scales,
+            &self.expanded_layer_groups,
             &self.sidecar_model_summary,
             self.params_3d.palette,
             &self.volume_dims_label,

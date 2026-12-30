@@ -3,10 +3,12 @@
 //! Unified 3-tab right drawer (`病灶检出` | `解剖分层` | `AI 助手`), completely replacing
 //! legacy navy/amber sidebars with QuickAgent Lab's original graphite + emerald design language.
 
+use std::collections::HashSet;
+
 use iced::mouse;
 use iced::widget::{button, column, container, image, mouse_area, row, scrollable, slider, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
-use qa_med_core::anatomy::{AnatomyLayer, DetectedNodule, LayerControls};
+use qa_med_core::anatomy::{AnatomyLayer, AnatomyPartInfo, BodyRegion, DetectedNodule, LayerControls};
 use qa_med_renderer::AnatomyColorPalette;
 
 use crate::gui::{InspectorTab, LayerQuickPreset, Msg};
@@ -86,6 +88,11 @@ pub fn view_right_inspector_drawer<'a>(
     nodule_zoom: Option<&'a image::Handle>,
     layers: LayerControls,
     solo_layer: Option<usize>,
+    solo_part: Option<(u8, usize)>,
+    body_region: BodyRegion,
+    anatomy_parts: &'a [AnatomyPartInfo],
+    part_scales: &'a [f32; 64],
+    expanded_layer_groups: &'a HashSet<usize>,
     sidecar_model_summary: &'a str,
     palette: AnatomyColorPalette,
     volume_dims_label: &'a str,
@@ -147,9 +154,17 @@ pub fn view_right_inspector_drawer<'a>(
             palette,
             volume_dims_label,
         ),
-        InspectorTab::Layers => {
-            view_layers_tab(layers, solo_layer, sidecar_model_summary, palette)
-        }
+        InspectorTab::Layers => view_layers_tab(
+            layers,
+            solo_layer,
+            solo_part,
+            body_region,
+            anatomy_parts,
+            part_scales,
+            expanded_layer_groups,
+            sidecar_model_summary,
+            palette,
+        ),
         InspectorTab::Assistant => view_ai_drawer_body(ai_state),
     };
 
@@ -344,13 +359,65 @@ fn view_findings_tab<'a>(
     .into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn view_layers_tab<'a>(
     layers: LayerControls,
     solo_layer: Option<usize>,
+    solo_part: Option<(u8, usize)>,
+    body_region: BodyRegion,
+    anatomy_parts: &'a [AnatomyPartInfo],
+    part_scales: &'a [f32; 64],
+    expanded_layer_groups: &'a HashSet<usize>,
     sidecar_model_summary: &'a str,
     palette: AnatomyColorPalette,
 ) -> Element<'a, Msg> {
     let swatches = palette.layer_swatches();
+    let all_expanded = expanded_layer_groups.len() >= 5;
+
+    let region_banner = container(
+        row![
+            column![
+                text(format!("{} · 动态解剖树", body_region.label_cn()))
+                    .size(12.0)
+                    .color(FG_PRIMARY),
+                text(format!("当前扫描范围检出 {} 项细分器官/结构", anatomy_parts.len()))
+                    .size(10.2)
+                    .color(FG_MUTED),
+            ]
+            .spacing(2),
+            space::horizontal(),
+            button(
+                text(if all_expanded { "收起分部" } else { "全部展开" })
+                    .size(10.4)
+                    .color(EMERALD_SOFT),
+            )
+            .padding([3, 8])
+            .style(|_, _| button::Style {
+                background: Some(Background::Color(Color::from_rgba8(16, 185, 129, 0.14))),
+                text_color: EMERALD_SOFT,
+                border: Border {
+                    radius: 6.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba8(16, 185, 129, 0.35),
+                },
+                ..Default::default()
+            })
+            .on_press(Msg::ToggleAllLayerGroups),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .padding([8, 10])
+    .width(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(BG_CARD)),
+        border: Border {
+            radius: 9.0.into(),
+            width: 1.0,
+            color: Color::from_rgba8(16, 185, 129, 0.28),
+        },
+        ..Default::default()
+    });
 
     let quick_btn = |label: &'static str, preset: LayerQuickPreset| {
         button(
@@ -377,7 +444,7 @@ fn view_layers_tab<'a>(
 
     let presets_card = container(
         column![
-            text("临床解剖组合预设").size(11.5).color(FG_MUTED),
+            text("临床解剖组合预设").size(11.2).color(FG_MUTED),
             row![
                 quick_btn("完整胸廓", LayerQuickPreset::FullThorax),
                 quick_btn("血管+结节", LayerQuickPreset::VesselsAndNodules),
@@ -403,7 +470,9 @@ fn view_layers_tab<'a>(
         ..Default::default()
     });
 
-    let mut layer_cards = column![presets_card].spacing(8).width(Length::Fill);
+    let mut layer_cards = column![region_banner, presets_card]
+        .spacing(8)
+        .width(Length::Fill);
 
     for layer in AnatomyLayer::ALL {
         let i = layer.index();
@@ -412,6 +481,11 @@ fn view_layers_tab<'a>(
         let vis = layers.visible[i];
         let op = layers.opacity[i];
         let is_solo = solo_layer == Some(i);
+        let group_parts: Vec<&AnatomyPartInfo> = anatomy_parts
+            .iter()
+            .filter(|p| p.group == layer)
+            .collect();
+        let is_expanded = expanded_layer_groups.contains(&i) && !group_parts.is_empty();
 
         let swatch = container(space().width(10).height(10)).style(move |_| container::Style {
             background: Some(Background::Color(dot_col)),
@@ -459,6 +533,37 @@ fn view_layers_tab<'a>(
         })
         .on_press(Msg::ToggleSoloLayer(i));
 
+        let expand_el: Element<'a, Msg> = if !group_parts.is_empty() {
+            button(
+                text(format!(
+                    "分部({}) {}",
+                    group_parts.len(),
+                    if is_expanded { "▴" } else { "▾" }
+                ))
+                .size(10.0)
+                .color(if is_expanded { EMERALD_SOFT } else { FG_MUTED }),
+            )
+            .padding([2, 6])
+            .style(move |_, _| button::Style {
+                background: Some(Background::Color(if is_expanded {
+                    Color::from_rgba8(16, 185, 129, 0.12)
+                } else {
+                    BG_CANVAS
+                })),
+                text_color: FG_MUTED,
+                border: Border {
+                    radius: 5.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
+                },
+                ..Default::default()
+            })
+            .on_press(Msg::ToggleLayerGroupExpand(i))
+            .into()
+        } else {
+            text("未检出").size(9.8).color(FG_MUTED).into()
+        };
+
         let toggle_btn = button(
             text(if vis { "显示" } else { "隐藏" })
                 .size(10.2)
@@ -485,40 +590,161 @@ fn view_layers_tab<'a>(
         })
         .on_press(Msg::ToggleLayerVisible(i));
 
-        let card = container(
-            column![
-                row![
-                    solo_btn,
-                    space::horizontal(),
-                    text(format!("{:.0}%", op * 100.0))
-                        .size(10.8)
-                        .color(FG_MUTED),
-                    toggle_btn,
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-                slider(0.0_f32..=1.0_f32, op, move |v| Msg::SetLayerOpacity(i, v))
-                    .step(0.02_f32)
-                    .width(Length::Fill),
+        let mut card_col = column![
+            row![
+                solo_btn,
+                expand_el,
+                space::horizontal(),
+                text(format!("{:.0}%", op * 100.0))
+                    .size(10.4)
+                    .color(FG_MUTED),
+                toggle_btn,
             ]
-            .spacing(6),
-        )
-        .padding([8, 10])
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(BG_CARD)),
-            border: Border {
-                radius: 9.0.into(),
-                width: 1.0,
-                color: if is_solo {
-                    Color::from_rgba8(16, 185, 129, 0.55)
-                } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+            .spacing(5)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+            slider(0.0_f32..=1.0_f32, op, move |v| Msg::SetLayerOpacity(i, v))
+                .step(0.02_f32)
+                .width(Length::Fill),
+        ]
+        .spacing(6);
+
+        // Dynamic fine-grained sub-organ rows inside expanded parent group!
+        if is_expanded {
+            let mut sub_col = column![].spacing(5).width(Length::Fill);
+            for part in group_parts {
+                let pid = part.part_id;
+                let p_scale = part_scales.get(pid as usize).copied().unwrap_or(1.0);
+                let p_vis = p_scale > 0.01;
+                let p_solo = solo_part == Some((pid, i));
+                let [pr, pg, pb] = part.color_rgb;
+                let p_dot = container(space().width(7).height(7)).style(move |_| {
+                    container::Style {
+                        background: Some(Background::Color(Color::from_rgb8(pr, pg, pb))),
+                        border: Border {
+                            radius: 999.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                });
+
+                let part_solo_btn = button(
+                    row![
+                        p_dot,
+                        text(if p_solo {
+                            format!("{} · 独显", part.name_cn)
+                        } else {
+                            part.name_cn.clone()
+                        })
+                        .size(11.0)
+                        .color(if p_solo {
+                            EMERALD_SOFT
+                        } else if p_vis {
+                            FG_PRIMARY
+                        } else {
+                            FG_MUTED
+                        }),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([2, 5])
+                .style(move |_, _| button::Style {
+                    background: Some(Background::Color(if p_solo {
+                        Color::from_rgba8(16, 185, 129, 0.16)
+                    } else {
+                        Color::TRANSPARENT
+                    })),
+                    text_color: FG_PRIMARY,
+                    border: Border {
+                        radius: 4.0.into(),
+                        width: if p_solo { 1.0 } else { 0.0 },
+                        color: Color::from_rgba8(16, 185, 129, 0.45),
+                    },
+                    ..Default::default()
+                })
+                .on_press(Msg::ToggleSoloPart(pid, i));
+
+                let part_vis_btn = button(
+                    text(if p_vis { "显" } else { "隐" })
+                        .size(9.8)
+                        .color(if p_vis { EMERALD_SOFT } else { FG_MUTED }),
+                )
+                .padding([1, 6])
+                .style(move |_, _| button::Style {
+                    background: Some(Background::Color(if p_vis {
+                        Color::from_rgba8(16, 185, 129, 0.12)
+                    } else {
+                        BG_CANVAS
+                    })),
+                    text_color: FG_PRIMARY,
+                    border: Border {
+                        radius: 4.0.into(),
+                        width: 1.0,
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
+                    },
+                    ..Default::default()
+                })
+                .on_press(Msg::TogglePartVisible(pid));
+
+                sub_col = sub_col.push(
+                    column![
+                        row![
+                            part_solo_btn,
+                            space::horizontal(),
+                            text(format!("{:.0}%", p_scale * 100.0))
+                                .size(9.8)
+                                .color(FG_MUTED),
+                            part_vis_btn,
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                        slider(0.0_f32..=1.0_f32, p_scale, move |v| Msg::SetPartScale(pid, v))
+                            .step(0.05_f32)
+                            .width(Length::Fill),
+                    ]
+                    .spacing(3),
+                );
+            }
+            card_col = card_col.push(
+                container(sub_col)
+                    .padding(Padding {
+                        top: 6.0,
+                        right: 4.0,
+                        bottom: 2.0,
+                        left: 10.0,
+                    })
+                    .width(Length::Fill)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(BG_CANVAS)),
+                        border: Border {
+                            radius: 7.0.into(),
+                            width: 1.0,
+                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.05),
+                        },
+                        ..Default::default()
+                    }),
+            );
+        }
+
+        let card = container(card_col)
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(BG_CARD)),
+                border: Border {
+                    radius: 9.0.into(),
+                    width: 1.0,
+                    color: if is_solo || solo_part.is_some_and(|(_, g)| g == i) {
+                        Color::from_rgba8(16, 185, 129, 0.55)
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+                    },
                 },
-            },
-            ..Default::default()
-        });
+                ..Default::default()
+            });
 
         layer_cards = layer_cards.push(card);
     }

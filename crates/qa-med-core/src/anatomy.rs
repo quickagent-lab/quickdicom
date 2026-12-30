@@ -140,7 +140,48 @@ pub struct DetectedNodule {
     pub voxel_count: usize,
 }
 
-/// Full 3D thoracic semantic segmentation + nodule findings on an isotropic working grid.
+/// Auto-detected anatomical scan region from DICOM geometry & HU distribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyRegion {
+    #[default]
+    Thorax,
+    ThoraxAbdomen,
+    Abdomen,
+    Head,
+    General,
+}
+
+impl BodyRegion {
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::Thorax => "胸部 CT",
+            Self::ThoraxAbdomen => "胸腹联合 CT",
+            Self::Abdomen => "腹部 CT",
+            Self::Head => "头颅 CT",
+            Self::General => "通用三维 CT",
+        }
+    }
+}
+
+/// Dynamic sub-organ / anatomical part detected inside the current CT scan FOV.
+/// Only structures actually present (non-zero voxels) are populated per study.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnatomyPartInfo {
+    /// GPU shader slot ID (`1..=63`).
+    pub part_id: u8,
+    /// Stable programmatic key (e.g. `"lung_ru"`, `"bone_spine"`, `"nodule_0"`, `"ts_liver"`).
+    pub key: String,
+    /// Parent anatomical group (`肺叶` / `肺血管` / `气道` / `心脏血管` / `骨骼` / `结节`).
+    pub group: AnatomyLayer,
+    /// Localized Chinese label displayed in the filter tree.
+    pub name_cn: String,
+    pub voxel_count: usize,
+    pub default_opacity: f32,
+    pub color_rgb: [u8; 3],
+}
+
+/// Full 3D thoracic semantic segmentation + dynamic sub-organ catalog + nodule findings.
 #[derive(Debug, Clone)]
 pub struct AnatomyAnalysis {
     pub nx: usize,
@@ -150,8 +191,14 @@ pub struct AnatomyAnalysis {
     pub spacing: [f32; 3],
     /// Normalized midline X (`0..1`) separating Right Lung (`< midline_norm_x`) and Left Lung (`>= midline_norm_x`).
     pub midline_norm_x: f32,
+    /// Auto-detected anatomical scan region (`胸部 CT` / `胸腹联合 CT` / `腹部 CT` / `头颅 CT`...).
+    pub body_region: BodyRegion,
     /// Per-voxel semantic layer (`0` = background/soft wall, `1..=6` = `AnatomyLayer as u8`).
     pub labels: Vec<u8>,
+    /// Per-voxel dynamic sub-organ part ID (`0` = uncategorized, `1..=63` = `AnatomyPartInfo::part_id`).
+    pub part_labels: Vec<u8>,
+    /// Dynamic list of anatomical sub-parts detected within THIS scan's field of view.
+    pub parts: Vec<AnatomyPartInfo>,
     /// Smooth closed pleural envelope wrapping both lungs (`0` or `1`).
     pub lung_envelope: Vec<u8>,
     /// Detected focal pulmonary nodules sorted by equivalent diameter descending.
@@ -542,16 +589,320 @@ pub fn analyze_thorax_anatomy(vol: &Volume3d) -> AnatomyAnalysis {
         n.id = format!("N{:02}", i + 1);
     }
 
+    let (body_region, part_labels, parts) = build_dynamic_parts(
+        &hu_grid,
+        &mut labels,
+        &lung_envelope,
+        &nodules,
+        nx,
+        ny,
+        nz,
+        spacing,
+        midline_norm_x,
+        [lung_x_min, lung_x_max, lung_y_min, lung_y_max, lung_z_min, lung_z_max],
+    );
+
     AnatomyAnalysis {
         nx,
         ny,
         nz,
         spacing,
         midline_norm_x,
+        body_region,
         labels,
+        part_labels,
+        parts,
         lung_envelope,
         nodules,
     }
+}
+
+/// Auto-detect scan region and dynamically partition present voxels into fine-grained
+/// anatomical sub-organs (`1..=63`) so only organs genuinely present in THIS CT's FOV appear.
+#[allow(clippy::too_many_arguments)]
+fn build_dynamic_parts(
+    hu_grid: &[i16],
+    labels: &mut [u8],
+    lung_envelope: &[u8],
+    nodules: &[DetectedNodule],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    spacing: [f32; 3],
+    midline_norm_x: f32,
+    lung_bbox: [usize; 6],
+) -> (BodyRegion, Vec<u8>, Vec<AnatomyPartInfo>) {
+    let plane = nx * ny;
+    let total = plane * nz;
+    let mut part_labels = vec![0u8; total];
+
+    let [lx_min, lx_max, ly_min, ly_max, lz_min, lz_max] = lung_bbox;
+    let lung_vox = lung_envelope.iter().filter(|&&v| v != 0).count();
+    let vox_vol_mm3 = spacing[0] * spacing[1] * spacing[2];
+    let lung_vol_ml = (lung_vox as f32 * vox_vol_mm3) / 1000.0;
+    let z_span_mm = nz as f32 * spacing[2];
+    let sub_diaph_mm = lz_min as f32 * spacing[2];
+
+    let body_region = if lung_vol_ml >= 450.0 {
+        if sub_diaph_mm >= 65.0 || z_span_mm >= 440.0 {
+            BodyRegion::ThoraxAbdomen
+        } else {
+            BodyRegion::Thorax
+        }
+    } else if z_span_mm <= 240.0 {
+        BodyRegion::Head
+    } else {
+        BodyRegion::Abdomen
+    };
+
+    // Fixed semantic part slots (`1..=25`) — only slots with non-zero voxels get exported!
+    const P_LUNG_RU: u8 = 1;
+    const P_LUNG_RM: u8 = 2;
+    const P_LUNG_RL: u8 = 3;
+    const P_LUNG_LU: u8 = 4;
+    const P_LUNG_LL: u8 = 5;
+    const P_VESSEL_R: u8 = 6;
+    const P_VESSEL_L: u8 = 7;
+    const P_AIRWAY_TRACHEA: u8 = 8;
+    const P_AIRWAY_BRONCHI: u8 = 9;
+    const P_HEART_CORE: u8 = 10;
+    const P_HEART_AORTA: u8 = 11;
+    const P_ORGAN_LIVER: u8 = 12;
+    const P_ORGAN_SPLEEN: u8 = 13;
+    const P_BONE_SPINE: u8 = 14;
+    const P_BONE_STERNUM: u8 = 15;
+    const P_BONE_RIBS_R: u8 = 16;
+    const P_BONE_RIBS_L: u8 = 17;
+    const P_BONE_SHOULDER: u8 = 18;
+    const P_NODULE_BASE: u8 = 20; // 20..=25 for up to 6 nodules
+
+    let mid_x = (midline_norm_x * nx as f32).clamp(1.0, (nx.saturating_sub(1)) as f32);
+    let lz_span = (lz_max.saturating_sub(lz_min)).max(1) as f32;
+    let ly_span = (ly_max.saturating_sub(ly_min)).max(1) as f32;
+    let lx_span = (lx_max.saturating_sub(lx_min)).max(1) as f32;
+    let carina_z = lz_min as f32 + lz_span * 0.62;
+
+    // Detect optional upper-abdomen solid organs (liver/spleen) only when scan extends below lungs
+    let check_upper_abdomen = lung_vol_ml >= 450.0 && lz_min >= 8 && sub_diaph_mm >= 30.0;
+
+    let mut counts = [0usize; 64];
+
+    for z in 0..nz {
+        let z_off = z * plane;
+        let z_lung_frac = ((z as f32 - lz_min as f32) / lz_span).clamp(0.0, 1.0);
+        for y in 0..ny {
+            let y_off = z_off + y * nx;
+            let y_lung_frac = ((y as f32 - ly_min as f32) / ly_span).clamp(0.0, 1.0);
+            let y_norm = y as f32 / ny.max(1) as f32;
+            for x in 0..nx {
+                let idx = y_off + x;
+                let lbl = labels[idx];
+                let xf = x as f32;
+                let is_left = xf >= mid_x;
+
+                let pid = match lbl {
+                    1 => {
+                        // Lung parenchyma -> 5 anatomical lobes
+                        if !is_left {
+                            if z_lung_frac >= 0.56 {
+                                P_LUNG_RU
+                            } else if z_lung_frac >= 0.30 && y_lung_frac <= 0.56 {
+                                P_LUNG_RM
+                            } else {
+                                P_LUNG_RL
+                            }
+                        } else if z_lung_frac >= 0.48 || (z_lung_frac >= 0.34 && y_lung_frac <= 0.48) {
+                            P_LUNG_LU
+                        } else {
+                            P_LUNG_LL
+                        }
+                    }
+                    2 => {
+                        if is_left { P_VESSEL_L } else { P_VESSEL_R }
+                    }
+                    3 => {
+                        if z as f32 >= carina_z && (xf - mid_x).abs() <= lx_span * 0.14 {
+                            P_AIRWAY_TRACHEA
+                        } else {
+                            P_AIRWAY_BRONCHI
+                        }
+                    }
+                    4 => {
+                        // Mediastinum: anterior-inferior heart vs posterior/superior aorta & great vessels
+                        if z_lung_frac <= 0.56 && y_norm <= 0.56 {
+                            P_HEART_CORE
+                        } else {
+                            P_HEART_AORTA
+                        }
+                    }
+                    5 => {
+                        // Thoracic skeleton: spine (posterior midline), sternum (anterior midline),
+                        // shoulder girdle (upper superior lateral), left/right ribs
+                        let dx_mid = (xf - mid_x).abs();
+                        if y_norm >= 0.58 && dx_mid <= lx_span * 0.20 {
+                            P_BONE_SPINE
+                        } else if y_norm <= 0.34 && dx_mid <= lx_span * 0.15 {
+                            P_BONE_STERNUM
+                        } else if z_lung_frac >= 0.78 && dx_mid >= lx_span * 0.18 {
+                            P_BONE_SHOULDER
+                        } else if is_left {
+                            P_BONE_RIBS_L
+                        } else {
+                            P_BONE_RIBS_R
+                        }
+                    }
+                    6 => {
+                        // Assign nodule voxel to closest detected nodule center (N01..N06)
+                        if nodules.is_empty() {
+                            P_NODULE_BASE
+                        } else {
+                            let nx_f = xf / nx.max(1) as f32;
+                            let ny_f = y as f32 / ny.max(1) as f32;
+                            let nz_f = z as f32 / nz.max(1) as f32;
+                            let mut best_i = 0usize;
+                            let mut best_d2 = f32::MAX;
+                            for (ni, n) in nodules.iter().enumerate() {
+                                let dx = nx_f - n.center_norm[0];
+                                let dy = ny_f - n.center_norm[1];
+                                let dz = nz_f - n.center_norm[2];
+                                let d2 = dx * dx + dy * dy + dz * dz;
+                                if d2 < best_d2 {
+                                    best_d2 = d2;
+                                    best_i = ni;
+                                }
+                            }
+                            P_NODULE_BASE + (best_i.min(5) as u8)
+                        }
+                    }
+                    0 if check_upper_abdomen && z < lz_min => {
+                        // Upper abdominal parenchymal organs within scan FOV (liver on right, spleen on left)
+                        // using smooth anatomical ellipsoidal envelopes (never hard box cuts!)
+                        let hu = hu_grid[idx];
+                        if (25..=115).contains(&hu) {
+                            let dz_norm = (lz_min.saturating_sub(z) as f32) / (lz_min.max(1) as f32);
+                            let lx_half = (lx_span * 0.5).max(1.0);
+                            if !is_left {
+                                // Right upper quadrant liver dome
+                                let ex = (xf - (mid_x - lx_half * 0.52)) / (lx_half * 0.44);
+                                let ey = (y_norm - 0.48) / 0.22;
+                                let ez = (dz_norm - 0.45) / 0.48;
+                                if ex * ex + ey * ey + ez * ez <= 1.0 {
+                                    labels[idx] = AnatomyLayer::Heart as u8;
+                                    P_ORGAN_LIVER
+                                } else {
+                                    0
+                                }
+                            } else {
+                                // Left upper posterior quadrant spleen
+                                let ex = (xf - (mid_x + lx_half * 0.58)) / (lx_half * 0.28);
+                                let ey = (y_norm - 0.58) / 0.16;
+                                let ez = (dz_norm - 0.42) / 0.36;
+                                if ex * ex + ey * ey + ez * ez <= 1.0 {
+                                    labels[idx] = AnatomyLayer::Heart as u8;
+                                    P_ORGAN_SPLEEN
+                                } else {
+                                    0
+                                }
+                            }
+                        } else {
+                            0
+                        }
+                    }
+                    _ => 0,
+                };
+
+                // Also tag lung envelope boundary voxels so smooth glass lung mesh picks lobe part_ids!
+                let final_pid = if pid != 0 {
+                    pid
+                } else if lung_envelope[idx] != 0 {
+                    if !is_left {
+                        if z_lung_frac >= 0.56 {
+                            P_LUNG_RU
+                        } else if z_lung_frac >= 0.30 && y_lung_frac <= 0.56 {
+                            P_LUNG_RM
+                        } else {
+                            P_LUNG_RL
+                        }
+                    } else if z_lung_frac >= 0.48 || (z_lung_frac >= 0.34 && y_lung_frac <= 0.48) {
+                        P_LUNG_LU
+                    } else {
+                        P_LUNG_LL
+                    }
+                } else {
+                    0
+                };
+
+                if final_pid != 0 {
+                    part_labels[idx] = final_pid;
+                    counts[final_pid as usize] += 1;
+                }
+            }
+        }
+    }
+
+    let catalog: &[(u8, &str, AnatomyLayer, &str, [u8; 3])] = &[
+        (P_LUNG_RU, "lung_ru", AnatomyLayer::Lung, "右肺上叶", [117, 201, 238]),
+        (P_LUNG_RM, "lung_rm", AnatomyLayer::Lung, "右肺中叶", [102, 186, 232]),
+        (P_LUNG_RL, "lung_rl", AnatomyLayer::Lung, "右肺下叶", [86, 174, 240]),
+        (P_LUNG_LU, "lung_lu", AnatomyLayer::Lung, "左肺上叶", [130, 210, 244]),
+        (P_LUNG_LL, "lung_ll", AnatomyLayer::Lung, "左肺下叶", [96, 182, 236]),
+        (P_VESSEL_R, "vessel_r", AnatomyLayer::Vessels, "右肺血管树", [236, 82, 104]),
+        (P_VESSEL_L, "vessel_l", AnatomyLayer::Vessels, "左肺血管树", [244, 102, 122]),
+        (P_AIRWAY_TRACHEA, "airway_trachea", AnatomyLayer::Airways, "气管与隆突", [242, 236, 226]),
+        (P_AIRWAY_BRONCHI, "airway_bronchi", AnatomyLayer::Airways, "支气管树", [224, 232, 242]),
+        (P_HEART_CORE, "heart_core", AnatomyLayer::Heart, "心脏轮廓", [214, 88, 114]),
+        (P_HEART_AORTA, "heart_aorta", AnatomyLayer::Heart, "主动脉与纵隔大血管", [186, 82, 140]),
+        (P_ORGAN_LIVER, "organ_liver", AnatomyLayer::Heart, "肝脏（扫描范围）", [198, 142, 214]),
+        (P_ORGAN_SPLEEN, "organ_spleen", AnatomyLayer::Heart, "脾脏（扫描范围）", [176, 124, 206]),
+        (P_BONE_SPINE, "bone_spine", AnatomyLayer::Bone, "脊柱椎体", [168, 186, 210]),
+        (P_BONE_STERNUM, "bone_sternum", AnatomyLayer::Bone, "胸骨", [156, 176, 202]),
+        (P_BONE_RIBS_R, "bone_ribs_r", AnatomyLayer::Bone, "右侧肋骨", [148, 168, 194]),
+        (P_BONE_RIBS_L, "bone_ribs_l", AnatomyLayer::Bone, "左侧肋骨", [148, 168, 194]),
+        (P_BONE_SHOULDER, "bone_shoulder", AnatomyLayer::Bone, "锁骨与肩胛带", [160, 178, 204]),
+    ];
+
+    let mut parts = Vec::new();
+    for &(pid, key, group, name_cn, color_rgb) in catalog {
+        let vc = counts[pid as usize];
+        let min_vox = if pid == P_ORGAN_LIVER || pid == P_ORGAN_SPLEEN {
+            400
+        } else {
+            24
+        };
+        if vc >= min_vox {
+            parts.push(AnatomyPartInfo {
+                part_id: pid,
+                key: key.to_string(),
+                group,
+                name_cn: name_cn.to_string(),
+                voxel_count: vc,
+                default_opacity: if pid == P_ORGAN_LIVER || pid == P_ORGAN_SPLEEN {
+                    0.0
+                } else {
+                    group.default_opacity()
+                },
+                color_rgb,
+            });
+        }
+    }
+
+    for (ni, n) in nodules.iter().enumerate() {
+        let pid = P_NODULE_BASE + (ni.min(5) as u8);
+        let vc = counts[pid as usize].max(n.voxel_count);
+        if vc > 0 {
+            parts.push(AnatomyPartInfo {
+                part_id: pid,
+                key: format!("nodule_{ni}"),
+                group: AnatomyLayer::Nodules,
+                name_cn: format!("{} {}", n.id, n.lobe),
+                voxel_count: vc,
+                default_opacity: 1.0,
+                color_rgb: [16, 225, 152],
+            });
+        }
+    }
+
+    (body_region, part_labels, parts)
 }
 
 /// Per-slice patient torso mask: border flood-fill exterior air, erode 3px to sever any thin

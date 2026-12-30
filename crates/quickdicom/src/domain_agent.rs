@@ -4,16 +4,24 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
+use qa_med_core::anatomy::analyze_thorax_anatomy;
+use qa_med_core::anatomy_mesh::extract_anatomy_meshes;
 use qa_med_core::workspace::MedicalWorkspace;
+use qa_med_renderer::VolumeRenderParams;
 use qa_mini_agent::{
     AttachmentKind, MiniAgentDomain, ToolOutput, display_clean_path, has_dicom_magic,
     load_attachment_from_path, normalize_user_path,
 };
 use serde_json::{Value, json};
+
+use crate::office_export::{
+    export_clinical_docx_report, export_clinical_pptx_report, export_clinical_xlsx_report,
+    open_with_system_app,
+};
 
 pub struct MedicalMiniDomain {
     pub workspace: Arc<MedicalWorkspace>,
@@ -32,15 +40,18 @@ impl MiniAgentDomain for MedicalMiniDomain {
 
     fn system_prompt(&self) -> String {
         "你是内置于 QuickDICOM 医疗影像工作台的专属 AI 辅助阅片助手（Mini QuickAgent）。\n\
-         你的职责是严格使用提供的医疗影像工具帮助用户完成：\n\
+         你的职责是严格使用提供的医疗影像与内置办公报告工具帮助用户完成：\n\
          - 浏览本地病例文件夹并自动在软件中打开指定 DICOM 影像/压缩包（dicom_browse_folder → dicom_open）\n\
          - 读取用户上传或指定路径的体检/CT/病理文档及截图（medical_read_document + 对话附件）\n\
+         - 查询当前扫描范围内动态识别的全部解剖器官组织（dicom_list_anatomy_parts）\n\
          - 排片布局切换、窗宽窗位调窗、MPR/3D 容积重建与剖切、HU 密度探测、骨骼/血管 3D 网格导出（STL/GLB）\n\
+         - 一键生成办公级医疗诊断报告：Word 诊断报告（dicom_export_report_docx，含 3D 全景图、病灶 2D 特写、定量表与你的结构化诊断正文）、Excel 定量统计表（dicom_export_nodules_xlsx）、PPT 病例汇报（dicom_export_case_pptx）\n\
          重要原则：\n\
          1. 当用户让你「去某文件夹找某个影像并打开」或上传了影像目录/压缩包时，主动调用 dicom_browse_folder 定位目录后立即调用 dicom_open 在软件中打开，界面会自动实时刷新 3 联 MPR 与 4× MSAA 3D 重建。\n\
-         2. 当用户上传或提供报告文档（.docx/.pdf/.txt/.md/.png/.jpg）时，结合文档内容与当前已载入的 CT 数据做对照汇报。\n\
-         3. 回答简洁专业，用中文汇报关键参数（路径、窗宽/窗位、层号、HU 值、毫米尺寸或导出路径）。\n\
-         4. 仅用于科研、教学与辅助阅片，严禁替代执业医师下达最终临床诊断结论。"
+         2. 当用户让你「生成诊断报告 / 导出 Word / 导出 Excel / 制作病例 PPT」时，先基于当前 CT 病灶与解剖数据组织好规范中文诊断正文（检查所见、影像学印象、随访建议），直接调用对应的 dicom_export_report_docx / dicom_export_nodules_xlsx / dicom_export_case_pptx 工具生成文件并汇报保存路径。\n\
+         3. 当用户上传或提供报告文档（.docx/.pdf/.txt/.md/.png/.jpg）时，结合文档内容与当前已载入的 CT 数据做对照汇报。\n\
+         4. 回答简洁专业，用中文汇报关键参数（路径、窗宽/窗位、层号、HU 值、毫米尺寸或导出路径）。\n\
+         5. 仅用于科研、教学与辅助阅片，严禁替代执业医师下达最终临床诊断结论。"
             .to_string()
     }
 
@@ -207,6 +218,47 @@ impl MiniAgentDomain for MedicalMiniDomain {
                     }
                 }
             }),
+            json!({
+                "name": "dicom_list_anatomy_parts",
+                "description": "获取当前已载入 CT 自动识别的解剖部位（胸部/胸腹/腹部/头颅）以及扫描范围内实际存在的全部动态细分器官组织清单与检出病灶列表。",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "dicom_export_report_docx",
+                "description": "一键生成规范可编辑的 Word 医疗影像诊断报告 (.docx)，自动嵌入 4x MSAA 3D 重建图、重点结节 2D 肺窗特写图、病灶定量表格及 AI 撰写的检查所见/影像学印象/随访建议。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "output_path": { "type": "string", "description": "可选保存路径（不填则自动保存到系统临时目录）" },
+                        "report_title": { "type": "string", "description": "可选病例/报告标题" },
+                        "narrative_markdown": { "type": "string", "description": "AI 撰写的 Markdown 格式检查所见、影像学印象与临床建议正文" },
+                        "open_after": { "type": "boolean", "description": "生成后是否用系统默认 Word/WPS 打开，默认 true" }
+                    }
+                }
+            }),
+            json!({
+                "name": "dicom_export_nodules_xlsx",
+                "description": "导出当前病例的 Excel (.xlsx) 多工作表定量数据（工作表1：病灶定量表；工作表2：动态解剖器官体积统计）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "output_path": { "type": "string", "description": "可选保存路径" },
+                        "open_after": { "type": "boolean", "description": "导出后是否用系统默认软件打开，默认 false" }
+                    }
+                }
+            }),
+            json!({
+                "name": "dicom_export_case_pptx",
+                "description": "一键生成 16:9 MDT 多学科病例汇报 PowerPoint (.pptx)，含封面页、3D 解剖重建全景页及重点结节特写与 AI 诊断结论页。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "output_path": { "type": "string", "description": "可选保存路径" },
+                        "narrative_markdown": { "type": "string", "description": "AI 撰写的汇报摘要与诊断意见" },
+                        "open_after": { "type": "boolean", "description": "导出后是否用系统默认软件打开，默认 true" }
+                    }
+                }
+            }),
         ]
     }
 
@@ -352,9 +404,202 @@ impl MiniAgentDomain for MedicalMiniDomain {
                 let res = ws.apply_action(args)?;
                 Ok(ToolOutput::text_only(serde_json::to_string_pretty(&res)?, false))
             }
+            "dicom_list_anatomy_parts" => {
+                let Some((_, vol)) = ws.volume_for_series(None) else {
+                    bail!("当前尚未载入任何 3D CT 病例，请先打开 DICOM 序列。");
+                };
+                let analysis = analyze_thorax_anatomy(&vol);
+                let parts_json: Vec<Value> = analysis
+                    .parts
+                    .iter()
+                    .map(|p| {
+                        json!({
+                            "part_id": p.part_id,
+                            "key": p.key,
+                            "group": p.group.label_cn(),
+                            "name": p.name_cn,
+                            "voxel_count": p.voxel_count,
+                        })
+                    })
+                    .collect();
+                let nodules_json: Vec<Value> = analysis
+                    .nodules
+                    .iter()
+                    .map(|n| {
+                        json!({
+                            "id": n.id,
+                            "lobe": n.lobe,
+                            "diameter_mm": (n.diameter_mm * 10.0).round() / 10.0,
+                            "volume_mm3": (n.volume_mm3 * 10.0).round() / 10.0,
+                            "mean_hu": n.mean_hu.round(),
+                            "max_hu": n.max_hu.round(),
+                        })
+                    })
+                    .collect();
+                Ok(ToolOutput::text_only(
+                    serde_json::to_string_pretty(&json!({
+                        "body_region": analysis.body_region.label_cn(),
+                        "volume_dims": [vol.nx, vol.ny, vol.nz],
+                        "spacing_mm": vol.spacing,
+                        "part_count": parts_json.len(),
+                        "parts": parts_json,
+                        "nodules": nodules_json,
+                    }))?,
+                    false,
+                ))
+            }
+            "dicom_export_report_docx" => {
+                let Some((_, vol)) = ws.volume_for_series(None) else {
+                    bail!("当前尚未载入任何 3D CT 病例，无法生成诊断报告。");
+                };
+                let analysis = analyze_thorax_anatomy(&vol);
+                let meshes = extract_anatomy_meshes(&vol, &analysis);
+                let study_title = args["report_title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| active_study_title(&ws));
+                let out_path = resolve_report_output_path(
+                    args["output_path"].as_str(),
+                    "QuickDICOM_诊断报告",
+                    "docx",
+                );
+                let narrative = args["narrative_markdown"].as_str();
+                let params = VolumeRenderParams::default();
+                let saved = export_clinical_docx_report(
+                    &out_path,
+                    &study_title,
+                    analysis.body_region,
+                    &vol,
+                    &meshes,
+                    &analysis.parts,
+                    &analysis.nodules,
+                    (!analysis.nodules.is_empty()).then_some(0),
+                    &params,
+                    narrative,
+                )?;
+                if args["open_after"].as_bool().unwrap_or(true) {
+                    open_with_system_app(&saved);
+                }
+                Ok(ToolOutput::text_only(
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "format": "docx",
+                        "path": display_clean_path(&saved),
+                        "body_region": analysis.body_region.label_cn(),
+                        "nodule_count": analysis.nodules.len(),
+                        "part_count": analysis.parts.len(),
+                    }))?,
+                    false,
+                ))
+            }
+            "dicom_export_nodules_xlsx" => {
+                let Some((_, vol)) = ws.volume_for_series(None) else {
+                    bail!("当前尚未载入任何 3D CT 病例，无法导出 Excel 定量表。");
+                };
+                let analysis = analyze_thorax_anatomy(&vol);
+                let study_title = active_study_title(&ws);
+                let out_path = resolve_report_output_path(
+                    args["output_path"].as_str(),
+                    "QuickDICOM_病灶定量表",
+                    "xlsx",
+                );
+                let saved = export_clinical_xlsx_report(
+                    &out_path,
+                    &study_title,
+                    analysis.body_region,
+                    &vol,
+                    &analysis.parts,
+                    &analysis.nodules,
+                )?;
+                if args["open_after"].as_bool().unwrap_or(false) {
+                    open_with_system_app(&saved);
+                }
+                Ok(ToolOutput::text_only(
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "format": "xlsx",
+                        "path": display_clean_path(&saved),
+                        "nodule_count": analysis.nodules.len(),
+                        "part_count": analysis.parts.len(),
+                    }))?,
+                    false,
+                ))
+            }
+            "dicom_export_case_pptx" => {
+                let Some((_, vol)) = ws.volume_for_series(None) else {
+                    bail!("当前尚未载入任何 3D CT 病例，无法生成 PPT 病例汇报。");
+                };
+                let analysis = analyze_thorax_anatomy(&vol);
+                let meshes = extract_anatomy_meshes(&vol, &analysis);
+                let study_title = active_study_title(&ws);
+                let out_path = resolve_report_output_path(
+                    args["output_path"].as_str(),
+                    "QuickDICOM_MDT病例汇报",
+                    "pptx",
+                );
+                let narrative = args["narrative_markdown"].as_str();
+                let params = VolumeRenderParams::default();
+                let saved = export_clinical_pptx_report(
+                    &out_path,
+                    &study_title,
+                    analysis.body_region,
+                    &vol,
+                    &meshes,
+                    &analysis.parts,
+                    &analysis.nodules,
+                    (!analysis.nodules.is_empty()).then_some(0),
+                    &params,
+                    narrative,
+                )?;
+                if args["open_after"].as_bool().unwrap_or(true) {
+                    open_with_system_app(&saved);
+                }
+                Ok(ToolOutput::text_only(
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "format": "pptx",
+                        "path": display_clean_path(&saved),
+                        "slides": 3,
+                    }))?,
+                    false,
+                ))
+            }
             other => bail!("未知 QuickDICOM 工具：{other}"),
         }
     }
+}
+
+fn active_study_title(ws: &MedicalWorkspace) -> String {
+    let snap = ws.snapshot();
+    snap.studies
+        .iter()
+        .find(|s| Some(s.study_uid.as_str()) == snap.active_study_uid.as_deref())
+        .or_else(|| snap.studies.first())
+        .map(|s| {
+            if !s.study_description.trim().is_empty() {
+                s.study_description.clone()
+            } else {
+                "胸部薄层 CT".into()
+            }
+        })
+        .unwrap_or_else(|| "胸部薄层 CT".into())
+}
+
+fn resolve_report_output_path(raw: Option<&str>, stem: &str, ext: &str) -> PathBuf {
+    if let Some(p) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut pb = normalize_user_path(p);
+        if pb.extension().is_none() {
+            pb.set_extension(ext);
+        }
+        return pb;
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("{stem}_{ts}.{ext}"))
 }
 
 /// Safely scan a directory tree for DICOM study folders, ZIP archives, and medical report documents/images.
@@ -501,7 +746,7 @@ mod tests {
 
         let fresh_ws = Arc::new(MedicalWorkspace::new());
         let domain = MedicalMiniDomain::new(Arc::clone(&fresh_ws));
-        assert_eq!(domain.tool_definitions().len(), 13);
+        assert_eq!(domain.tool_definitions().len(), 17);
 
         // 1. Agent browses root folder and discovers both DICOM folder & report doc
         let browse = domain

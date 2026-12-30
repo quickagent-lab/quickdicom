@@ -21,7 +21,25 @@ struct MeshUniforms {
     palette_info: vec4<f32>,
     // Arbitrary slice-clip plane: dot(cut_plane.xyz, world_pos) + cut_plane.w > 0 -> discard
     cut_plane: vec4<f32>,
+    // Per-part dynamic opacity/visibility multiplier (`0..=63`)
+    part_scales: array<vec4<f32>, 16>,
 };
+
+fn part_scale_at(pid: u32) -> f32 {
+    if (pid == 0u || pid >= 64u) {
+        return 1.0;
+    }
+    let v = u.part_scales[pid >> 2u];
+    let lane = pid & 3u;
+    if (lane == 0u) {
+        return v.x;
+    } else if (lane == 1u) {
+        return v.y;
+    } else if (lane == 2u) {
+        return v.z;
+    }
+    return v.w;
+}
 
 @group(0) @binding(0)
 var<uniform> u: MeshUniforms;
@@ -82,7 +100,7 @@ fn fs_bg(in: BgOut) -> @location(0) vec4<f32> {
 struct MeshIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) tag: vec2<f32>, // x = layer_id (1..6), y = side_sign (-1, 0, +1)
+    @location(2) tag: vec3<f32>, // x = layer_id (1..6), y = side_sign (-1, 0, +1), z = part_id (0..63)
 };
 
 struct MeshOut {
@@ -90,6 +108,7 @@ struct MeshOut {
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) layer_id: f32,
+    @location(3) part_scale: f32,
 };
 
 fn explode_offset(layer_id: i32, side_sign: f32, explode: f32) -> vec3<f32> {
@@ -132,14 +151,20 @@ fn breath_offset(pos: vec3<f32>, layer_id: i32, breath: f32) -> vec3<f32> {
 @vertex
 fn vs_mesh(in: MeshIn) -> MeshOut {
     let lid = i32(round(in.tag.x));
+    let p_scale = part_scale_at(u32(max(round(in.tag.z), 0.0)));
     let b_off = breath_offset(in.pos, lid, u.palette_info.y);
     let e_off = explode_offset(lid, in.tag.y, u.cam_right.w);
     let wp = in.pos + b_off + e_off;
     var out: MeshOut;
-    out.clip_pos = u.view_proj * vec4<f32>(wp, 1.0);
+    if (p_scale <= 0.005) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    } else {
+        out.clip_pos = u.view_proj * vec4<f32>(wp, 1.0);
+    }
     out.world_pos = wp;
     out.world_normal = normalize(in.normal);
     out.layer_id = in.tag.x;
+    out.part_scale = p_scale;
     return out;
 }
 
@@ -168,7 +193,7 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) is_front: bool) -> @location(0) v
         }
     }
 
-    let layer_op = u.focus_and_op.w;
+    let layer_op = u.focus_and_op.w * clamp(in.part_scale, 0.0, 1.0);
     if (layer_op <= 0.005) {
         discard;
     }
@@ -395,6 +420,7 @@ struct ParticleOut {
     @location(2) ndotv: f32,
     @location(3) seed: f32,
     @location(4) layer_id: f32,
+    @location(5) part_scale: f32,
 };
 
 @vertex
@@ -409,6 +435,7 @@ fn vs_nebula_point(@builtin(vertex_index) vidx: u32, in: MeshIn) -> ParticleOut 
     );
     let q = quad[vidx];
     let lid = i32(round(in.tag.x));
+    let p_scale = part_scale_at(u32(max(round(in.tag.z), 0.0)));
     let b_off = breath_offset(in.pos, lid, u.palette_info.y);
     let e_off = explode_offset(lid, in.tag.y, u.cam_right.w);
     let seed = fract(sin(dot(in.pos, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
@@ -422,12 +449,17 @@ fn vs_nebula_point(@builtin(vertex_index) vidx: u32, in: MeshIn) -> ParticleOut 
     let ndotv = abs(dot(normalize(in.normal), V));
 
     var out: ParticleOut;
-    out.clip_pos = u.view_proj * vec4<f32>(wp, 1.0);
+    if (p_scale <= 0.005) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    } else {
+        out.clip_pos = u.view_proj * vec4<f32>(wp, 1.0);
+    }
     out.uv = q;
     out.world_pos = center;
     out.ndotv = ndotv;
     out.seed = seed;
     out.layer_id = in.tag.x;
+    out.part_scale = p_scale;
     return out;
 }
 
@@ -442,7 +474,7 @@ fn fs_nebula_point(in: ParticleOut) -> @location(0) vec4<f32> {
             discard;
         }
     }
-    let layer_op = u.focus_and_op.w;
+    let layer_op = u.focus_and_op.w * clamp(in.part_scale, 0.0, 1.0);
     if (layer_op <= 0.005) {
         discard;
     }

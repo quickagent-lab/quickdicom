@@ -4,6 +4,7 @@
 //! `.nii.gz` outputs or custom 1..=6 label volumes) and discover bundled sidecar `.onnx` weights
 //! inside `<exe_dir>/models/` without bloating the core portable executable.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use flate2::read::GzDecoder;
 
-use crate::anatomy::{AnatomyAnalysis, AnatomyLayer, DetectedNodule};
+use crate::anatomy::{AnatomyAnalysis, AnatomyLayer, AnatomyPartInfo, BodyRegion, DetectedNodule};
 use crate::volume3d::Volume3d;
 
 /// Inventory of sidecar AI segmentation models found next to the executable (`models/`).
@@ -84,32 +85,62 @@ pub fn discover_sidecar_models() -> SidecarModelInventory {
     inv
 }
 
-/// Map TotalSegmentator v2 standard integer label IDs (or direct `1..=6` QuickDICOM IDs)
-/// into `AnatomyLayer as u8`.
-fn map_external_label_to_layer(raw: i32, max_label_seen: i32) -> u8 {
+/// Map a TotalSegmentator v2 integer label ID (or 1..=6 QuickDICOM ID) to
+/// `(parent_group, key, localized_cn_name, swatch_rgb)`.
+fn map_totalsegmentator_organ(
+    raw: i32,
+    max_label_seen: i32,
+) -> Option<(AnatomyLayer, String, String, [u8; 3])> {
     if raw <= 0 {
-        return 0;
+        return None;
     }
-    // Direct QuickDICOM 1..=6 label volume
     if max_label_seen <= 6 {
-        return (raw as u8).clamp(1, 6);
+        let layer = match raw {
+            1 => AnatomyLayer::Lung,
+            2 => AnatomyLayer::Vessels,
+            3 => AnatomyLayer::Airways,
+            4 => AnatomyLayer::Heart,
+            5 => AnatomyLayer::Bone,
+            _ => AnatomyLayer::Nodules,
+        };
+        return Some((
+            layer,
+            format!("mask_{raw}"),
+            layer.label_cn().to_string(),
+            layer.color_rgb(),
+        ));
     }
-    // TotalSegmentator v2 standard 117-class thorax IDs:
-    // 10..=14: lung lobes (LU, LL, RU, RM, RL)
-    // 15: trachea / airway
-    // 51..=68: heart & great vessels (heart, aorta, IVC, SVC, pulmonary_vein, brachiocephalic, etc.)
-    // 69..=74: pulmonary_artery / iliac / etc.
-    // 25..=50, 75..=117: vertebrae, ribs, sternum, clavicula, scapula, humerus
-    match raw {
-        10..=14 => AnatomyLayer::Lung as u8,
-        15 => AnatomyLayer::Airways as u8,
-        52 | 53 | 54 | 55 | 56 | 57 | 58 | 62 | 63 => AnatomyLayer::Heart as u8,
-        51 | 61 | 64 | 65 | 66 => AnatomyLayer::Vessels as u8,
-        25..=50 | 69..=117 => AnatomyLayer::Bone as u8,
-        // Nodules / lesions if annotated at high ID (>= 200)
-        200..=255 => AnatomyLayer::Nodules as u8,
-        _ => AnatomyLayer::Heart as u8,
-    }
+    let meta = match raw {
+        1 => (AnatomyLayer::Heart, "ts_spleen", "脾脏", [186, 134, 214]),
+        2 => (AnatomyLayer::Heart, "ts_kidney_r", "右肾", [198, 136, 198]),
+        3 => (AnatomyLayer::Heart, "ts_kidney_l", "左肾", [198, 136, 198]),
+        4 => (AnatomyLayer::Heart, "ts_gallbladder", "胆囊", [148, 204, 152]),
+        5 => (AnatomyLayer::Heart, "ts_liver", "肝脏", [206, 138, 172]),
+        6 => (AnatomyLayer::Heart, "ts_stomach", "胃", [212, 168, 146]),
+        7 => (AnatomyLayer::Heart, "ts_pancreas", "胰腺", [214, 184, 132]),
+        10 => (AnatomyLayer::Lung, "ts_lung_lu", "左肺上叶", [130, 210, 244]),
+        11 => (AnatomyLayer::Lung, "ts_lung_ll", "左肺下叶", [96, 182, 236]),
+        12 => (AnatomyLayer::Lung, "ts_lung_ru", "右肺上叶", [117, 201, 238]),
+        13 => (AnatomyLayer::Lung, "ts_lung_rm", "右肺中叶", [102, 186, 232]),
+        14 => (AnatomyLayer::Lung, "ts_lung_rl", "右肺下叶", [86, 174, 240]),
+        15 => (AnatomyLayer::Airways, "ts_esophagus", "食管", [210, 176, 226]),
+        16 => (AnatomyLayer::Airways, "ts_trachea", "气管与支气管", [242, 236, 226]),
+        17 => (AnatomyLayer::Heart, "ts_thyroid", "甲状腺", [206, 152, 224]),
+        25..=50 => (AnatomyLayer::Bone, "ts_spine", "脊柱椎体", [168, 186, 210]),
+        51 => (AnatomyLayer::Vessels, "ts_pulmonary_artery", "肺动脉", [236, 82, 104]),
+        52 => (AnatomyLayer::Heart, "ts_heart", "心脏", [228, 92, 102]),
+        53 => (AnatomyLayer::Heart, "ts_aorta", "主动脉", [234, 102, 118]),
+        54..=58 | 62 | 63 => (AnatomyLayer::Heart, "ts_great_vessels", "腔静脉与弓上大血管", [186, 92, 146]),
+        59..=61 | 64..=68 => (AnatomyLayer::Vessels, "ts_pulmonary_vein", "肺静脉", [244, 108, 128]),
+        69..=74 => (AnatomyLayer::Bone, "ts_shoulder_arms", "锁骨与肩胛肱骨", [160, 178, 204]),
+        75..=79 => (AnatomyLayer::Bone, "ts_pelvis", "骨盆与股骨", [164, 182, 208]),
+        90..=115 => (AnatomyLayer::Bone, "ts_ribs", "肋骨", [148, 168, 194]),
+        116 => (AnatomyLayer::Bone, "ts_sternum", "胸骨", [156, 176, 202]),
+        117 => (AnatomyLayer::Bone, "ts_costal_cartilage", "肋软骨", [170, 192, 214]),
+        200..=255 => (AnatomyLayer::Nodules, "ts_lesion", "标注病灶", [16, 225, 152]),
+        _ => (AnatomyLayer::Heart, "ts_other", "其他器官", [186, 152, 216]),
+    };
+    Some((meta.0, format!("{}_{raw}", meta.1), meta.2.to_string(), meta.3))
 }
 
 /// Load a `.nii` or `.nii.gz` 3D integer segmentation mask and resample it onto `vol`
@@ -243,7 +274,13 @@ pub fn import_nifti_segmentation(
     ];
     let total = nx * ny * nz;
     let mut labels = vec![0u8; total];
+    let mut part_labels = vec![0u8; total];
     let mut lung_envelope = vec![0u8; total];
+
+    // Group raw labels by semantic key so e.g. 24 individual ribs aggregate cleanly into one "肋骨" part
+    // while distinct organs (5 lung lobes, liver, spleen, aorta, heart, spine, sternum...) stay distinct!
+    let mut key_to_pid: BTreeMap<String, (u8, AnatomyLayer, String, [u8; 3], usize)> = BTreeMap::new();
+    let mut next_pid = 1u8;
 
     for z in 0..nz {
         let sz_i = ((z as f32 / (nz.saturating_sub(1).max(1) as f32)) * (sz - 1) as f32)
@@ -255,15 +292,57 @@ pub fn import_nifti_segmentation(
                 let sx_i = ((x as f32 / (nx.saturating_sub(1).max(1) as f32)) * (sx - 1) as f32)
                     .round() as usize;
                 let raw = src_labels[(sz_i * sy + sy_i) * sx + sx_i];
-                let mapped = map_external_label_to_layer(raw, max_label);
                 let dst = (z * ny + y) * nx + x;
-                labels[dst] = mapped;
-                if mapped == AnatomyLayer::Lung as u8 {
-                    lung_envelope[dst] = 1;
+                if let Some((layer, raw_key, name_cn, color_rgb)) =
+                    map_totalsegmentator_organ(raw, max_label)
+                {
+                    let group_key = raw_key
+                        .rsplit_once('_')
+                        .filter(|(base, _)| matches!(*base, "ts_ribs" | "ts_spine" | "ts_pelvis" | "ts_shoulder_arms" | "ts_great_vessels" | "ts_pulmonary_vessel"))
+                        .map(|(base, _)| base.to_string())
+                        .unwrap_or(raw_key);
+                    let entry = key_to_pid.entry(group_key).or_insert_with(|| {
+                        let pid = next_pid.min(63);
+                        if next_pid < 63 {
+                            next_pid += 1;
+                        }
+                        (pid, layer, name_cn, color_rgb, 0)
+                    });
+                    entry.4 += 1;
+                    labels[dst] = layer as u8;
+                    part_labels[dst] = entry.0;
+                    if layer == AnatomyLayer::Lung {
+                        lung_envelope[dst] = 1;
+                    }
                 }
             }
         }
     }
+
+    let mut parts: Vec<AnatomyPartInfo> = key_to_pid
+        .into_iter()
+        .map(|(key, (part_id, group, name_cn, color_rgb, voxel_count))| AnatomyPartInfo {
+            part_id,
+            key,
+            group,
+            name_cn,
+            voxel_count,
+            default_opacity: group.default_opacity(),
+            color_rgb,
+        })
+        .collect();
+    parts.sort_by_key(|p| (p.group.index(), p.part_id));
+
+    let has_lung = parts.iter().any(|p| p.group == AnatomyLayer::Lung);
+    let has_abdomen = parts
+        .iter()
+        .any(|p| matches!(p.key.as_str(), "ts_liver_5" | "ts_spleen_1" | "ts_kidney_r_2" | "ts_kidney_l_3"));
+    let body_region = match (has_lung, has_abdomen) {
+        (true, true) => BodyRegion::ThoraxAbdomen,
+        (true, false) => BodyRegion::Thorax,
+        (false, true) => BodyRegion::Abdomen,
+        (false, false) => BodyRegion::General,
+    };
 
     Ok(AnatomyAnalysis {
         nx,
@@ -271,7 +350,10 @@ pub fn import_nifti_segmentation(
         nz,
         spacing,
         midline_norm_x: 0.5,
+        body_region,
         labels,
+        part_labels,
+        parts,
         lung_envelope,
         nodules: fallback_nodules.to_vec(),
     })
@@ -318,5 +400,6 @@ mod tests {
         assert!(analysis.labels.iter().any(|&l| l == AnatomyLayer::Vessels as u8));
         assert!(analysis.labels.iter().any(|&l| l == AnatomyLayer::Bone as u8));
         assert_eq!(analysis.lung_envelope[0], 1);
+        assert_eq!(analysis.parts.len(), 4);
     }
 }

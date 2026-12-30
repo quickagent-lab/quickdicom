@@ -2,6 +2,8 @@
 
 #[allow(dead_code)]
 pub mod domain_agent;
+#[allow(dead_code)]
+pub mod office_export;
 #[cfg(feature = "gui")]
 pub mod gui;
 #[cfg(feature = "gui")]

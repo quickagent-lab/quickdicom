@@ -26,7 +26,7 @@ const INTERNAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 struct AnatomyGpuVertex {
     pos: [f32; 3],
     normal: [f32; 3],
-    meta: [f32; 2], // [layer_id (1..6), side_sign (-1, 0, +1)]
+    meta: [f32; 3], // [layer_id (1..6), side_sign (-1, 0, +1), part_id (0..63)]
 }
 
 #[repr(C)]
@@ -41,6 +41,7 @@ struct MeshUniforms {
     layer_and_slice: [f32; 4],
     palette_info: [f32; 4],
     cut_plane: [f32; 4],
+    part_scales: [[f32; 4]; 16],
 }
 
 struct GpuLayerBuffers {
@@ -191,7 +192,7 @@ impl MedicalMeshPipeline {
                 shader_location: 1,
             },
             wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x2,
+                format: wgpu::VertexFormat::Float32x3,
                 offset: 24,
                 shader_location: 2,
             },
@@ -778,6 +779,12 @@ impl MedicalMeshPipeline {
             _ => (params.slice_norm[0].clamp(0.0, 1.0) * 2.0 - 1.0) * self.world_half[0],
         };
         let cut_plane = params.active_cut_plane(self.world_half);
+        let scales = params.effective_part_scales();
+        let mut part_scales = [[1.0f32; 4]; 16];
+        for g in 0..16 {
+            let b = g * 4;
+            part_scales[g] = [scales[b], scales[b + 1], scales[b + 2], scales[b + 3]];
+        }
 
         for i in 0..6 {
             let u = MeshUniforms {
@@ -800,6 +807,7 @@ impl MedicalMeshPipeline {
                     slice_axis as f32,
                 ],
                 cut_plane,
+                part_scales,
             };
             queue.write_buffer(&self.layer_uniform_bufs[i], 0, bytemuck::bytes_of(&u));
         }
@@ -987,12 +995,16 @@ fn upload_layer_mesh(device: &wgpu::Device, mesh: &AnatomyLayerMesh) -> Option<G
     let verts: Vec<AnatomyGpuVertex> = mesh
         .positions
         .iter()
-        .zip(mesh.normals.iter())
-        .zip(mesh.side_signs.iter())
-        .map(|((&pos, &normal), &side)| AnatomyGpuVertex {
-            pos,
-            normal,
-            meta: [mesh.layer as f32, side],
+        .enumerate()
+        .map(|(i, &pos)| {
+            let normal = mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+            let side = mesh.side_signs.get(i).copied().unwrap_or(0.0);
+            let pid = mesh.part_ids.get(i).copied().unwrap_or(0) as f32;
+            AnatomyGpuVertex {
+                pos,
+                normal,
+                meta: [mesh.layer as f32, side, pid],
+            }
         })
         .collect();
 

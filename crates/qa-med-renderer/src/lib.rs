@@ -173,6 +173,11 @@ pub struct VolumeRenderParams {
     pub anim_time: f32,
     /// Optional solo anatomical layer (`Some(0..6)`); hides other layers and renders this layer opaque.
     pub solo_layer: Option<usize>,
+    /// Optional solo dynamic sub-organ (`Some((part_id, parent_group_idx))`); isolates one single organ!
+    pub solo_part: Option<(u8, usize)>,
+    /// Per-part relative opacity/visibility multiplier (`0.0` = hidden, `1.0` = full group opacity)
+    /// indexed by `AnatomyPartInfo::part_id` (`1..=63`).
+    pub part_scales: [f32; 64],
     pub focus_world: Option<[f32; 3]>,
     pub clip_depth: f32,
     pub refined: bool,
@@ -211,8 +216,15 @@ impl VolumeRenderParams {
         }
     }
 
-    /// Effective per-layer opacities taking `solo_layer` into account.
+    /// Effective per-layer opacities taking `solo_layer` and `solo_part` into account.
     pub fn effective_layer_opacities(&self) -> [f32; 6] {
+        if let Some((_pid, group_idx)) = self.solo_part
+            && group_idx < 6
+        {
+            let mut out = [0.0f32; 6];
+            out[group_idx] = 1.0;
+            return out;
+        }
         if let Some(solo) = self.solo_layer
             && solo < 6
         {
@@ -221,6 +233,18 @@ impl VolumeRenderParams {
             return out;
         }
         self.layers.effective_opacities()
+    }
+
+    /// Effective per-part GPU scale factors (`[f32; 64]`) honoring `solo_part`.
+    pub fn effective_part_scales(&self) -> [f32; 64] {
+        if let Some((pid, _)) = self.solo_part
+            && (pid as usize) < 64
+        {
+            let mut out = [0.0f32; 64];
+            out[pid as usize] = 1.0;
+            return out;
+        }
+        self.part_scales
     }
 }
 
@@ -246,6 +270,8 @@ impl Default for VolumeRenderParams {
             breath_phase: 0.0,
             anim_time: 0.0,
             solo_layer: None,
+            solo_part: None,
+            part_scales: [1.0; 64],
             focus_world: None,
             clip_depth: 0.0,
             refined: true,

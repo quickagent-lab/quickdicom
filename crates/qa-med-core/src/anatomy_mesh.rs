@@ -21,6 +21,9 @@ pub struct AnatomyLayerMesh {
     /// Laterality sign (`-1.0` = Right lung/side, `+1.0` = Left lung/side, `0.0` = Midline)
     /// used by the GPU vertex shader for 144fps zero-rebuild Exploded View ("结构拆解").
     pub side_signs: Vec<f32>,
+    /// Dynamic sub-organ part ID (`0` = default, `1..=63` = `AnatomyPartInfo::part_id`) per vertex
+    /// for 144fps zero-rebuild per-organ visibility, opacity & solo filtering.
+    pub part_ids: Vec<u8>,
     /// Triangle indices (CCW outward).
     pub indices: Vec<u32>,
 }
@@ -145,6 +148,8 @@ pub fn extract_anatomy_meshes(vol: &Volume3d, analysis: &AnatomyAnalysis) -> Ana
 
     let midline_world_x = (analysis.midline_norm_x * 2.0 - 1.0) * world_half[0];
 
+    let part_labels = &analysis.part_labels;
+
     let extracted: Vec<AnatomyLayerMesh> = layer_specs
         .par_iter()
         .map(|&layer| match layer {
@@ -161,6 +166,7 @@ pub fn extract_anatomy_meshes(vol: &Volume3d, analysis: &AnatomyAnalysis) -> Ana
                     gy,
                     gz,
                     &field,
+                    part_labels,
                     0.46,
                     8,
                     0.50,
@@ -196,6 +202,7 @@ pub fn extract_anatomy_meshes(vol: &Volume3d, analysis: &AnatomyAnalysis) -> Ana
                     gy,
                     gz,
                     &field,
+                    part_labels,
                     0.34,
                     2,
                     0.36,
@@ -214,6 +221,7 @@ pub fn extract_anatomy_meshes(vol: &Volume3d, analysis: &AnatomyAnalysis) -> Ana
                     gy,
                     gz,
                     &field,
+                    part_labels,
                     0.38,
                     5,
                     0.48,
@@ -224,7 +232,7 @@ pub fn extract_anatomy_meshes(vol: &Volume3d, analysis: &AnatomyAnalysis) -> Ana
                 )
             }
             AnatomyLayer::Heart => {
-                // Smooth mediastinal heart & great vessels
+                // Smooth mediastinal heart & great vessels (+ upper abdomen organs if in FOV)
                 let mut field = sample_mask(|l| l == AnatomyLayer::Heart as u8);
                 blur_3d_separable(&mut field, gx, gy, gz, 2);
                 extract_field_mesh(
@@ -232,6 +240,7 @@ pub fn extract_anatomy_meshes(vol: &Volume3d, analysis: &AnatomyAnalysis) -> Ana
                     gy,
                     gz,
                     &field,
+                    part_labels,
                     0.46,
                     8,
                     0.50,
@@ -257,6 +266,7 @@ pub fn extract_anatomy_meshes(vol: &Volume3d, analysis: &AnatomyAnalysis) -> Ana
                     gy,
                     gz,
                     &field,
+                    part_labels,
                     0.42,
                     4,
                     0.46,
@@ -275,6 +285,7 @@ pub fn extract_anatomy_meshes(vol: &Volume3d, analysis: &AnatomyAnalysis) -> Ana
                     gy,
                     gz,
                     &field,
+                    part_labels,
                     0.30,
                     4,
                     0.46,
@@ -286,13 +297,14 @@ pub fn extract_anatomy_meshes(vol: &Volume3d, analysis: &AnatomyAnalysis) -> Ana
                 // If a tiny 4 mm nodule got smoothed away at stride 2, ensure every detected
                 // nodule has a crisp visible smooth icosphere of its true physical diameter!
                 if mesh.is_empty() && !analysis.nodules.is_empty() {
-                    for n in &analysis.nodules {
+                    for (ni, n) in analysis.nodules.iter().enumerate() {
                         let r_world = (n.diameter_mm * 0.5 / max_dim).max(0.012);
                         append_smooth_sphere(
                             &mut mesh,
                             Vec3::from_array(n.world_pos),
                             r_world,
                             if n.world_pos[0] >= 0.0 { 1.0 } else { -1.0 },
+                            20 + (ni.min(5) as u8),
                         );
                     }
                 }
@@ -406,6 +418,7 @@ fn extract_field_mesh(
     ny: usize,
     nz: usize,
     field: &[f32],
+    part_labels: &[u8],
     iso: f32,
     smooth_iters: u32,
     smooth_lambda: f32,
@@ -690,6 +703,13 @@ fn extract_field_mesh(
     let mut out_pos = Vec::with_capacity(positions.len());
     let mut out_nrm = Vec::with_capacity(positions.len());
     let mut out_side = Vec::with_capacity(positions.len());
+    let mut out_parts = Vec::with_capacity(positions.len());
+    let has_part_grid = part_labels.len() == nx * ny * nz;
+    let plane = nx * ny;
+    let inv_hx = if world_half[0] > 1e-6 { 0.5 / world_half[0] } else { 0.0 };
+    let inv_hy = if world_half[1] > 1e-6 { 0.5 / world_half[1] } else { 0.0 };
+    let inv_hz = if world_half[2] > 1e-6 { 0.5 / world_half[2] } else { 0.0 };
+
     for (p, n) in positions.iter().zip(normals.iter()) {
         out_pos.push(p.to_array());
         let unit = if n.length_squared() > 1e-12 {
@@ -709,6 +729,23 @@ fn extract_field_mesh(
             None => 0.0,
         };
         out_side.push(side);
+        let pid = if has_part_grid {
+            let ux = ((p.x + world_half[0]) * inv_hx).clamp(0.0, 1.0);
+            let uz = ((p.y + world_half[1]) * inv_hy).clamp(0.0, 1.0);
+            let uy = (1.0 - ((p.z + world_half[2]) * inv_hz)).clamp(0.0, 1.0);
+            let ix = ((ux * (nx - 1) as f32).round() as usize).min(nx - 1);
+            let iy = ((uy * (ny - 1) as f32).round() as usize).min(ny - 1);
+            let iz = ((uz * (nz - 1) as f32).round() as usize).min(nz - 1);
+            let direct = part_labels[iz * plane + iy * nx + ix];
+            if direct != 0 {
+                direct
+            } else {
+                sample_nearest_part(part_labels, nx, ny, nz, ix, iy, iz)
+            }
+        } else {
+            0
+        };
+        out_parts.push(pid);
     }
 
     AnatomyLayerMesh {
@@ -716,8 +753,49 @@ fn extract_field_mesh(
         positions: out_pos,
         normals: out_nrm,
         side_signs: out_side,
+        part_ids: out_parts,
         indices,
     }
+}
+
+#[inline]
+fn sample_nearest_part(
+    part_labels: &[u8],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    ix: usize,
+    iy: usize,
+    iz: usize,
+) -> u8 {
+    let plane = nx * ny;
+    for r in 1..=2isize {
+        for dz in -r..=r {
+            let z = iz as isize + dz;
+            if z < 0 || z >= nz as isize {
+                continue;
+            }
+            let z_off = z as usize * plane;
+            for dy in -r..=r {
+                let y = iy as isize + dy;
+                if y < 0 || y >= ny as isize {
+                    continue;
+                }
+                let y_off = z_off + y as usize * nx;
+                for dx in -r..=r {
+                    let x = ix as isize + dx;
+                    if x < 0 || x >= nx as isize {
+                        continue;
+                    }
+                    let v = part_labels[y_off + x as usize];
+                    if v != 0 {
+                        return v;
+                    }
+                }
+            }
+        }
+    }
+    0
 }
 
 /// Fast volume-preserving Taubin smoothing using CSR adjacency (single allocation, parallelizable).
@@ -766,7 +844,13 @@ fn taubin_smooth_fast(
 }
 
 /// Append a smooth UV sphere for small nodules whose sub-voxel mask fell below stride threshold.
-fn append_smooth_sphere(mesh: &mut AnatomyLayerMesh, center: Vec3, radius: f32, side_sign: f32) {
+fn append_smooth_sphere(
+    mesh: &mut AnatomyLayerMesh,
+    center: Vec3,
+    radius: f32,
+    side_sign: f32,
+    part_id: u8,
+) {
     let stacks = 12usize;
     let slices = 16usize;
     let base = mesh.positions.len() as u32;
@@ -781,6 +865,7 @@ fn append_smooth_sphere(mesh: &mut AnatomyLayerMesh, center: Vec3, radius: f32, 
             mesh.positions.push(p.to_array());
             mesh.normals.push(n.to_array());
             mesh.side_signs.push(side_sign);
+            mesh.part_ids.push(part_id);
         }
     }
     let ring = (slices + 1) as u32;
