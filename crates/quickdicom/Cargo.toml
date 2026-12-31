@@ -11,7 +11,7 @@ description = "Pure-Rust DICOM viewer, WGPU 3D volume renderer, Surface Nets STL
 
 [features]
 default = []
-gui = ["dep:iced", "dep:iced_runtime", "dep:qa-med-iced", "dep:rfd"]
+gui = ["dep:iced", "dep:iced_runtime", "dep:qa-iced-ai-dock", "dep:qa-med-iced", "dep:rfd"]
 
 [[bin]]
 name = "quickdicom-cli"
@@ -31,6 +31,7 @@ iced_runtime = { version = "0.14.0", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
 qa-3d-core = { git = "https://github.com/quickagent-lab/quick3d.git", tag = "v0.2.0" }
 qa-3d-renderer = { git = "https://github.com/quickagent-lab/quick3d.git", tag = "v0.2.0" }
+qa-iced-ai-dock = { git = "https://github.com/quickagent-lab/quickagent.git", branch = "master", optional = true }
 qa-med-core = { path = "../qa-med-core" }
 qa-med-iced = { path = "../qa-med-iced", optional = true }
 qa-med-renderer = { path = "../qa-med-renderer" }
