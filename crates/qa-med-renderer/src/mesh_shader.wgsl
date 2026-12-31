@@ -268,17 +268,30 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) is_front: bool) -> @location(0) v
         let wave_y = 0.42 * sin(u.palette_info.z * 1.15);
         let dy = in.world_pos.y - wave_y;
         let scan = exp(-dy * dy * 42.0);
-        let glow = (base_fill * 0.45 + fres * 0.24 + scan * 0.08) * (0.58 + 0.42 * depth_rel);
-        let alpha = clamp(glow * layer_op, 0.0, select(0.36, 0.85, lid == 6));
-        return vec4<f32>((col + vec3<f32>(0.14, 0.72, 0.88) * scan * 0.28) * (0.62 + 0.32 * fres), alpha);
+        let solid_t = smoothstep(0.50, 0.98, layer_op);
+        let glow = (base_fill * (0.45 + 0.95 * solid_t) + fres * (0.24 + 0.28 * solid_t) + scan * 0.08)
+            * (0.58 + 0.42 * depth_rel);
+        let max_a = select(mix(0.36, 0.82, solid_t), 0.90, lid == 6);
+        let alpha = clamp(glow * layer_op, 0.0, max_a);
+        return vec4<f32>((col + vec3<f32>(0.14, 0.72, 0.88) * scan * 0.28) * (0.68 + 0.36 * fres + 0.28 * solid_t), alpha);
     }
 
     // ── MODE 1: REALISTIC (Anatomical Studio PBR) ────────────────────────────
     if (mode > 0.5) {
         if (lid == 1) {
-            let fres = pow(1.0 - ndotv, 2.5);
-            let col = mix(vec3<f32>(0.58, 0.66, 0.76), vec3<f32>(0.88, 0.93, 0.98), fres);
-            let a = clamp((0.03 + 0.52 * fres) * layer_op * 0.52, 0.0, 0.75);
+            let fres = pow(1.0 - ndotv, 2.2);
+            let solid_t = smoothstep(0.45, 0.98, layer_op);
+            let glass_col = mix(vec3<f32>(0.58, 0.66, 0.76), vec3<f32>(0.88, 0.93, 0.98), fres);
+            let lung_albedo = vec3<f32>(0.76, 0.62, 0.64);
+            let hemi_l = mix(vec3<f32>(0.24, 0.25, 0.28), vec3<f32>(0.48, 0.50, 0.54), N.y * 0.5 + 0.5);
+            let solid_col = aces_tonemap(
+                lung_albedo * (hemi_l + vec3<f32>(1.08, 1.02, 0.96) * diff_key * 0.92 + vec3<f32>(0.62, 0.72, 0.88) * diff_fill * 0.38)
+                + vec3<f32>(1.0, 0.98, 0.96) * spec_36 * 0.26
+                + vec3<f32>(0.82, 0.88, 0.96) * rim_top * 0.28
+            );
+            let col = mix(glass_col, solid_col, solid_t);
+            let glass_a = (0.04 + 0.56 * fres) * layer_op * 0.58;
+            let a = clamp(mix(glass_a, 1.0, solid_t), 0.0, 1.0);
             return vec4<f32>(col, a);
         }
         var albedo = vec3<f32>(0.88, 0.84, 0.76);
@@ -375,38 +388,55 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) is_front: bool) -> @location(0) v
             + rim_c * (spec_36 * 0.56 + fres * 0.58);
         return vec4<f32>(aces_tonemap(lit), clamp(layer_op, 0.0, 1.0));
     } else if (lid == 4) {
-        // Heart & Great Vessels: Royal Amethyst-Wine (ClinicalCoral) or Rose-Crimson
+        // Heart & Great Vessels: translucent at default 46%, bright sculptural 3D surface toward 100%
         let fres = pow(1.0 - ndotv, 1.70);
-        let lo = select(vec3<f32>(0.42, 0.16, 0.34), vec3<f32>(0.68, 0.20, 0.28), pal > 0.5);
-        let hi = select(vec3<f32>(0.78, 0.40, 0.64), vec3<f32>(0.96, 0.48, 0.54), pal > 0.5);
-        let col = mix(lo, hi, fres) * (0.68 + 0.42 * wrap_key)
-            + vec3<f32>(0.96, 0.78, 0.88) * spec_18 * 0.22;
-        let a = clamp((0.16 + 0.58 * fres) * layer_op, 0.0, 0.84);
+        let solid_t = smoothstep(0.48, 0.98, layer_op);
+        let lo = select(vec3<f32>(0.48, 0.18, 0.38), vec3<f32>(0.72, 0.22, 0.30), pal > 0.5);
+        let hi = select(vec3<f32>(0.86, 0.48, 0.72), vec3<f32>(1.00, 0.54, 0.60), pal > 0.5);
+        let col = mix(lo, hi, max(fres, diff_key * 0.55 * solid_t)) * (0.72 + 0.46 * wrap_key + 0.26 * solid_t)
+            + vec3<f32>(0.98, 0.84, 0.92) * spec_18 * (0.24 + 0.22 * solid_t)
+            + vec3<f32>(0.86, 0.70, 0.84) * rim_top * (0.18 + 0.22 * solid_t);
+        let glass_a = (0.18 + 0.60 * fres) * layer_op;
+        let a = clamp(mix(glass_a, 1.0, solid_t), 0.0, 1.0);
         return vec4<f32>(aces_tonemap(col), a);
     } else if (lid == 5) {
-        // Thoracic Skeleton: Titanium-Silver Fresnel Contour
-        let fres = pow(1.0 - ndotv, 2.25);
-        let lo = select(vec3<f32>(0.48, 0.54, 0.62), vec3<f32>(0.42, 0.58, 0.78), pal > 1.5);
-        let hi = select(vec3<f32>(0.84, 0.88, 0.94), vec3<f32>(0.80, 0.91, 1.00), pal > 1.5);
-        let col = mix(lo, hi, fres) * (0.62 + 0.42 * wrap_key)
-            + vec3<f32>(0.92, 0.95, 1.0) * spec_36 * 0.16;
-        let a = clamp((0.028 + 0.66 * fres) * layer_op, 0.0, 0.80);
+        // Thoracic Skeleton: ghosted Fresnel contour at default 30%, bright solid ivory-titanium bone toward 100%
+        let fres = pow(1.0 - ndotv, 2.20);
+        let solid_t = smoothstep(0.45, 0.98, layer_op);
+        let lo = select(vec3<f32>(0.54, 0.58, 0.66), vec3<f32>(0.48, 0.64, 0.82), pal > 1.5);
+        let hi = select(vec3<f32>(0.90, 0.92, 0.96), vec3<f32>(0.84, 0.94, 1.00), pal > 1.5);
+        let bone_solid = vec3<f32>(0.88, 0.84, 0.77);
+        let glass_col = mix(lo, hi, fres) * (0.70 + 0.45 * wrap_key)
+            + vec3<f32>(0.96, 0.97, 1.0) * (spec_36 * 0.18 + rim_top * 0.22);
+        let solid_col = bone_solid * (0.34 + 0.54 * wrap_key + 0.52 * diff_key)
+            + vec3<f32>(0.68, 0.76, 0.88) * diff_fill * 0.24
+            + vec3<f32>(1.0, 0.98, 0.95) * (spec_36 * 0.36 + rim_top * 0.28);
+        let col = mix(glass_col, solid_col, solid_t);
+        let glass_a = (0.032 + 0.68 * fres) * layer_op;
+        let a = clamp(mix(glass_a, 1.0, solid_t), 0.0, 1.0);
         return vec4<f32>(aces_tonemap(col), a);
     } else {
-        // Lung Lobes (lid == 1): Platinum-Silver Glass (ClinicalCoral), Silver-Mint (EmeraldMicro), Ice-Blue (ClassicCyan)
-        let fres = pow(1.0 - ndotv, 2.20);
-        var inner_tint = vec3<f32>(0.44, 0.52, 0.64);
-        var rim_tint   = vec3<f32>(0.84, 0.90, 0.98);
+        // Lung Lobes (lid == 1): crystal-clear glass shell at default 42%, bright sculpted 3D lobes toward 100%
+        let fres = pow(1.0 - ndotv, 2.15);
+        let solid_t = smoothstep(0.45, 0.98, layer_op);
+        var inner_tint = vec3<f32>(0.52, 0.60, 0.72);
+        var rim_tint   = vec3<f32>(0.88, 0.94, 1.00);
         if (pal > 1.5) {
-            inner_tint = vec3<f32>(0.22, 0.56, 0.88);
-            rim_tint   = vec3<f32>(0.62, 0.90, 1.00);
+            inner_tint = vec3<f32>(0.28, 0.62, 0.92);
+            rim_tint   = vec3<f32>(0.68, 0.94, 1.00);
         } else if (pal > 0.5) {
-            inner_tint = vec3<f32>(0.22, 0.64, 0.56);
-            rim_tint   = vec3<f32>(0.66, 0.96, 0.86);
+            inner_tint = vec3<f32>(0.28, 0.70, 0.62);
+            rim_tint   = vec3<f32>(0.72, 0.98, 0.90);
         }
-        let col = mix(inner_tint, rim_tint, fres) * (0.82 + 0.28 * wrap_key)
-            + vec3<f32>(0.90, 0.95, 1.0) * rim_top * 0.34;
-        let a = clamp((0.036 + 0.82 * fres) * layer_op, 0.0, 0.88);
+        let glass_col = mix(inner_tint, rim_tint, fres) * (0.86 + 0.28 * wrap_key)
+            + vec3<f32>(0.92, 0.96, 1.0) * rim_top * 0.36;
+        let solid_col = mix(inner_tint * 0.88, rim_tint, 0.24 + 0.42 * fres)
+            * (0.36 + 0.54 * wrap_key + 0.50 * diff_key)
+            + vec3<f32>(0.68, 0.78, 0.92) * diff_fill * 0.24
+            + vec3<f32>(0.96, 0.98, 1.0) * (spec_18 * 0.30 + rim_top * 0.38);
+        let col = mix(glass_col, solid_col, solid_t);
+        let glass_a = (0.042 + 0.82 * fres) * layer_op;
+        let a = clamp(mix(glass_a, 1.0, solid_t), 0.0, 1.0);
         return vec4<f32>(aces_tonemap(col), a);
     }
 }

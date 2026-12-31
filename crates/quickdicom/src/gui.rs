@@ -2572,6 +2572,18 @@ pub fn capture_headless_ui_screenshot(
         "layers" => {
             app.inspector_tab = InspectorTab::Layers;
         }
+        "solo_lung" => {
+            app.inspector_tab = InspectorTab::Layers;
+            app.params_3d.solo_layer = Some(0);
+            app.params_3d.layers.opacity[0] = 1.0;
+            app.expanded_layer_groups.insert(0);
+        }
+        "solo_bone" => {
+            app.inspector_tab = InspectorTab::Layers;
+            app.params_3d.solo_layer = Some(4);
+            app.params_3d.layers.opacity[4] = 1.0;
+            app.expanded_layer_groups.insert(4);
+        }
         "nebula" => {
             app.inspector_tab = InspectorTab::Findings;
             app.params_3d.visual_mode = VolumeVisualMode::Nebula;

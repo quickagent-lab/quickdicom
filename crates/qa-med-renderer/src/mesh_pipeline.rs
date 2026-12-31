@@ -870,15 +870,26 @@ impl MedicalMeshPipeline {
 
         match self.last_mode {
             VolumeVisualMode::XRay => {
-                // Pass A: Crisp opaque anatomical cores (depth write ON)
+                // Pass A: Crisp opaque anatomical cores (depth write ON).
+                // When a normally translucent shell (Bone/Heart/Lung) is raised >= 82% (or Soloed),
+                // promote it into the opaque depth-written pass so 100% renders bright & sculptural!
                 draw_layer(&mut rpass, &self.opaque_pipeline, AnatomyLayer::Nodules);
                 draw_layer(&mut rpass, &self.opaque_pipeline, AnatomyLayer::Vessels);
                 draw_layer(&mut rpass, &self.opaque_pipeline, AnatomyLayer::Airways);
+                for shell in [AnatomyLayer::Bone, AnatomyLayer::Heart, AnatomyLayer::Lung] {
+                    if self.last_opacities[shell.index()] >= 0.82 {
+                        draw_layer(&mut rpass, &self.opaque_pipeline, shell);
+                    }
+                }
 
                 // Pass B: Translucent Fresnel glass shells (depth test ON, depth write OFF)
                 // Order: Skeleton -> Heart -> Synchronized Slice Plane -> Crystal-clear Lung Shell
-                draw_layer(&mut rpass, &self.glass_pipeline, AnatomyLayer::Bone);
-                draw_layer(&mut rpass, &self.glass_pipeline, AnatomyLayer::Heart);
+                if self.last_opacities[AnatomyLayer::Bone.index()] < 0.82 {
+                    draw_layer(&mut rpass, &self.glass_pipeline, AnatomyLayer::Bone);
+                }
+                if self.last_opacities[AnatomyLayer::Heart.index()] < 0.82 {
+                    draw_layer(&mut rpass, &self.glass_pipeline, AnatomyLayer::Heart);
+                }
                 if self.last_show_slice
                     && let Some(ref sbg) = self.slice_bg
                 {
@@ -887,15 +898,20 @@ impl MedicalMeshPipeline {
                     rpass.set_bind_group(1, sbg, &[]);
                     rpass.draw(0..6, 0..1);
                 }
-                draw_layer(&mut rpass, &self.glass_pipeline, AnatomyLayer::Lung);
+                if self.last_opacities[AnatomyLayer::Lung.index()] < 0.82 {
+                    draw_layer(&mut rpass, &self.glass_pipeline, AnatomyLayer::Lung);
+                }
             }
             VolumeVisualMode::Realistic => {
-                // Studio PBR solid anatomy with translucent glass lung envelope
+                // Studio PBR solid anatomy with translucent glass lung envelope (solid at >= 82%)
                 draw_layer(&mut rpass, &self.opaque_pipeline, AnatomyLayer::Nodules);
                 draw_layer(&mut rpass, &self.opaque_pipeline, AnatomyLayer::Vessels);
                 draw_layer(&mut rpass, &self.opaque_pipeline, AnatomyLayer::Airways);
                 draw_layer(&mut rpass, &self.opaque_pipeline, AnatomyLayer::Heart);
                 draw_layer(&mut rpass, &self.opaque_pipeline, AnatomyLayer::Bone);
+                if self.last_opacities[AnatomyLayer::Lung.index()] >= 0.82 {
+                    draw_layer(&mut rpass, &self.opaque_pipeline, AnatomyLayer::Lung);
+                }
                 if self.last_show_slice
                     && let Some(ref sbg) = self.slice_bg
                 {
@@ -904,7 +920,9 @@ impl MedicalMeshPipeline {
                     rpass.set_bind_group(1, sbg, &[]);
                     rpass.draw(0..6, 0..1);
                 }
-                draw_layer(&mut rpass, &self.glass_pipeline, AnatomyLayer::Lung);
+                if self.last_opacities[AnatomyLayer::Lung.index()] < 0.82 {
+                    draw_layer(&mut rpass, &self.glass_pipeline, AnatomyLayer::Lung);
+                }
             }
             VolumeVisualMode::Nebula => {
                 // Luminous additive holographic glow + starlight point-cloud particles & scan wave

@@ -564,14 +564,26 @@ fn view_layers_tab<'a>(
             text("未检出").size(9.8).color(FG_MUTED).into()
         };
 
+        let muted_by_solo = (solo_layer.is_some() && !is_solo)
+            || solo_part.is_some_and(|(_, g)| g != i);
         let toggle_btn = button(
-            text(if vis { "显示" } else { "隐藏" })
-                .size(10.2)
-                .color(if vis { EMERALD_SOFT } else { FG_MUTED }),
+            text(if muted_by_solo {
+                "独显屏蔽"
+            } else if vis {
+                "显示"
+            } else {
+                "隐藏"
+            })
+            .size(10.2)
+            .color(if muted_by_solo || !vis {
+                FG_MUTED
+            } else {
+                EMERALD_SOFT
+            }),
         )
         .padding([2, 8])
         .style(move |_, _| button::Style {
-            background: Some(Background::Color(if vis {
+            background: Some(Background::Color(if !muted_by_solo && vis {
                 Color::from_rgba8(16, 185, 129, 0.14)
             } else {
                 BG_CANVAS
@@ -580,7 +592,7 @@ fn view_layers_tab<'a>(
             border: Border {
                 radius: 5.0.into(),
                 width: 1.0,
-                color: if vis {
+                color: if !muted_by_solo && vis {
                     Color::from_rgba8(16, 185, 129, 0.35)
                 } else {
                     Color::from_rgba(1.0, 1.0, 1.0, 0.07)
@@ -666,14 +678,25 @@ fn view_layers_tab<'a>(
                 })
                 .on_press(Msg::ToggleSoloPart(pid, i));
 
+                let p_muted = muted_by_solo || (solo_part.is_some() && !p_solo);
                 let part_vis_btn = button(
-                    text(if p_vis { "显" } else { "隐" })
-                        .size(9.8)
-                        .color(if p_vis { EMERALD_SOFT } else { FG_MUTED }),
+                    text(if p_muted {
+                        "蔽"
+                    } else if p_vis {
+                        "显"
+                    } else {
+                        "隐"
+                    })
+                    .size(9.8)
+                    .color(if !p_muted && p_vis {
+                        EMERALD_SOFT
+                    } else {
+                        FG_MUTED
+                    }),
                 )
                 .padding([1, 6])
                 .style(move |_, _| button::Style {
-                    background: Some(Background::Color(if p_vis {
+                    background: Some(Background::Color(if !p_muted && p_vis {
                         Color::from_rgba8(16, 185, 129, 0.12)
                     } else {
                         BG_CANVAS
