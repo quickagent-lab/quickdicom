@@ -447,12 +447,17 @@ fn view_layers_tab<'a>(
             text("临床解剖组合预设").size(11.2).color(FG_MUTED),
             row![
                 quick_btn("完整胸廓", LayerQuickPreset::FullThorax),
-                quick_btn("血管+结节", LayerQuickPreset::VesselsAndNodules),
+                quick_btn("肺叶+气道（图谱）", LayerQuickPreset::LungsAndAirways),
             ]
             .spacing(6),
             row![
+                quick_btn("血管+结节", LayerQuickPreset::VesselsAndNodules),
                 quick_btn("气道+血管", LayerQuickPreset::AirwaysAndVessels),
+            ]
+            .spacing(6),
+            row![
                 quick_btn("仅胸廓骨", LayerQuickPreset::SkeletonOnly),
+                space().width(Length::Fill),
             ]
             .spacing(6),
         ]

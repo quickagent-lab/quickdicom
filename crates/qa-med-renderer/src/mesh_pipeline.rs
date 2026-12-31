@@ -786,10 +786,12 @@ impl MedicalMeshPipeline {
             part_scales[g] = [scales[b], scales[b + 1], scales[b + 2], scales[b + 3]];
         }
 
+        let mode_encoded =
+            params.visual_mode.as_f32() + if params.light_backdrop { 0.5 } else { 0.0 };
         for i in 0..6 {
             let u = MeshUniforms {
                 view_proj: vp.to_cols_array_2d(),
-                cam_pos: [eye.x, eye.y, eye.z, params.visual_mode.as_f32()],
+                cam_pos: [eye.x, eye.y, eye.z, mode_encoded],
                 cam_right: [right.x, right.y, right.z, params.explode_factor.clamp(0.0, 1.0)],
                 cam_up: [up.x, up.y, up.z, params.clip_depth.clamp(0.0, 0.92)],
                 cam_forward: [forward.x, forward.y, forward.z, f_active],
@@ -903,13 +905,13 @@ impl MedicalMeshPipeline {
                 }
             }
             VolumeVisualMode::Realistic => {
-                // Studio PBR solid anatomy with translucent glass lung envelope (solid at >= 82%)
+                // Studio PBR solid anatomy with organic fleshy lung lobes (solid at >= 72%)
                 draw_layer(&mut rpass, &self.opaque_pipeline, AnatomyLayer::Nodules);
                 draw_layer(&mut rpass, &self.opaque_pipeline, AnatomyLayer::Vessels);
                 draw_layer(&mut rpass, &self.opaque_pipeline, AnatomyLayer::Airways);
                 draw_layer(&mut rpass, &self.opaque_pipeline, AnatomyLayer::Heart);
                 draw_layer(&mut rpass, &self.opaque_pipeline, AnatomyLayer::Bone);
-                if self.last_opacities[AnatomyLayer::Lung.index()] >= 0.82 {
+                if self.last_opacities[AnatomyLayer::Lung.index()] >= 0.72 {
                     draw_layer(&mut rpass, &self.opaque_pipeline, AnatomyLayer::Lung);
                 }
                 if self.last_show_slice
@@ -920,7 +922,7 @@ impl MedicalMeshPipeline {
                     rpass.set_bind_group(1, sbg, &[]);
                     rpass.draw(0..6, 0..1);
                 }
-                if self.last_opacities[AnatomyLayer::Lung.index()] < 0.82 {
+                if self.last_opacities[AnatomyLayer::Lung.index()] < 0.72 {
                     draw_layer(&mut rpass, &self.glass_pipeline, AnatomyLayer::Lung);
                 }
             }

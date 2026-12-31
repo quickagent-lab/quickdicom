@@ -67,8 +67,16 @@ fn vs_bg(@builtin(vertex_index) idx: u32) -> BgOut {
 @fragment
 fn fs_bg(in: BgOut) -> @location(0) vec4<f32> {
     let d = length(in.uv - vec2<f32>(0.5, 0.48));
-    let mode = u.cam_pos.w;
+    let mode = floor(u.cam_pos.w + 0.1);
+    let light_bg = fract(u.cam_pos.w + 0.01) > 0.2;
     let pal = u.palette_info.x;
+
+    if (light_bg) {
+        // High-key medical atlas studio pure-white cyclorama with ultra-subtle soft vignette
+        let t = smoothstep(0.0, 0.95, d);
+        let col = mix(vec3<f32>(0.995, 0.996, 0.998), vec3<f32>(0.935, 0.945, 0.962), t);
+        return vec4<f32>(col, 1.0);
+    }
 
     // QuickDICOM neutral surgical graphite backdrop (distinct from navy-blue web clones)
     var center = vec3<f32>(0.072, 0.080, 0.094);
@@ -109,6 +117,8 @@ struct MeshOut {
     @location(1) world_normal: vec3<f32>,
     @location(2) layer_id: f32,
     @location(3) part_scale: f32,
+    @location(4) local_pos: vec3<f32>,
+    @location(5) side_sign: f32,
 };
 
 fn explode_offset(layer_id: i32, side_sign: f32, explode: f32) -> vec3<f32> {
@@ -165,6 +175,8 @@ fn vs_mesh(in: MeshIn) -> MeshOut {
     out.world_normal = normalize(in.normal);
     out.layer_id = in.tag.x;
     out.part_scale = p_scale;
+    out.local_pos = in.pos;
+    out.side_sign = in.tag.y;
     return out;
 }
 
@@ -175,6 +187,122 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
     let d = 0.59;
     let e = 0.14;
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// ── UV-Free 3D Procedural Biological Tissue & Cartilage Micro-Relief ─────────
+
+fn hash31(p: vec3<f32>) -> f32 {
+    var q = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));
+    q = q + dot(q, q.yxz + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+fn hash33(p: vec3<f32>) -> vec3<f32> {
+    var q = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));
+    q = q + dot(q, q.yxz + 33.33);
+    return fract((q.xxy + q.yxx) * q.zyx);
+}
+
+fn vnoise3(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let n000 = hash31(i + vec3<f32>(0.0, 0.0, 0.0));
+    let n100 = hash31(i + vec3<f32>(1.0, 0.0, 0.0));
+    let n010 = hash31(i + vec3<f32>(0.0, 1.0, 0.0));
+    let n110 = hash31(i + vec3<f32>(1.0, 1.0, 0.0));
+    let n001 = hash31(i + vec3<f32>(0.0, 0.0, 1.0));
+    let n101 = hash31(i + vec3<f32>(1.0, 0.0, 1.0));
+    let n011 = hash31(i + vec3<f32>(0.0, 1.0, 1.0));
+    let n111 = hash31(i + vec3<f32>(1.0, 1.0, 1.0));
+    let nx00 = mix(n000, n100, u.x);
+    let nx10 = mix(n010, n110, u.x);
+    let nx01 = mix(n001, n101, u.x);
+    let nx11 = mix(n011, n111, u.x);
+    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
+fn fbm3(p: vec3<f32>) -> f32 {
+    var v = 0.0;
+    var amp = 0.5;
+    var q = p;
+    for (var i = 0; i < 4; i = i + 1) {
+        v = v + amp * vnoise3(q);
+        q = q * 2.06 + vec3<f32>(13.7, -9.2, 5.4);
+        amp = amp * 0.5;
+    }
+    return v;
+}
+
+// 3D Cellular Voronoi (returns x = F1 cell center distance, y = F2 - F1 polygonal lobule edge)
+fn worley3(p: vec3<f32>) -> vec2<f32> {
+    let n = floor(p);
+    let f = fract(p);
+    var f1 = 8.0;
+    var f2 = 8.0;
+    for (var z = -1; z <= 1; z = z + 1) {
+        for (var y = -1; y <= 1; y = y + 1) {
+            for (var x = -1; x <= 1; x = x + 1) {
+                let g = vec3<f32>(f32(x), f32(y), f32(z));
+                let o = hash33(n + g);
+                let r = g + o - f;
+                let d = dot(r, r);
+                if (d < f1) {
+                    f2 = f1;
+                    f1 = d;
+                } else if (d < f2) {
+                    f2 = d;
+                }
+            }
+        }
+    }
+    let d1 = sqrt(f1);
+    let d2 = sqrt(f2);
+    return vec2<f32>(d1, d2 - d1);
+}
+
+fn lung_fissure_dist(lp: vec3<f32>, world_half: vec3<f32>, side_sign: f32) -> f32 {
+    let np = lp / max(world_half, vec3<f32>(0.01));
+    let warp = (vnoise3(lp * 12.0) - 0.5) * 0.024;
+    let ax = abs(np.x);
+    let lat_dip = max(ax - 0.20, 0.0);
+    if (side_sign < 0.0) {
+        // Right lung: gently arched horizontal fissure dipping naturally toward lateral costal edge
+        let y_h = 0.14 - 0.26 * lat_dip * lat_dip - 0.14 * lat_dip - 0.08 * max(-np.z, 0.0) + warp;
+        return abs(np.y - y_h);
+    } else {
+        // Left lung: graceful oblique fissure sweeping downward laterally
+        let y_o = 0.15 - 0.28 * lat_dip * lat_dip - 0.16 * lat_dip - 0.12 * (np.z - 0.12) + warp;
+        return abs(np.y - y_o);
+    }
+}
+
+fn lung_micro_height(lp: vec3<f32>, world_half: vec3<f32>, side_sign: f32) -> f32 {
+    let p = lp * 10.0;
+    // Subtle taut visceral pleural micro-undulation (avoid lumpy cauliflower relief)
+    let macro_u = fbm3(p * 1.15) * 0.22;
+    let fine_u  = vnoise3(p * 6.5) * 0.20 + vnoise3(p * 17.5) * 0.14;
+    let df = lung_fissure_dist(lp, world_half, side_sign);
+    let groove = (1.0 - smoothstep(0.0010, 0.0065, df)) * 0.22;
+    return macro_u + fine_u - groove;
+}
+
+fn trachea_ring_eval(lp: vec3<f32>) -> vec2<f32> {
+    // Align rings perpendicular to vertical trachea and ~42-deg diverging main bronchi
+    let bronchus_t = smoothstep(0.028, 0.078, abs(lp.x));
+    let axis_coord = mix(lp.y, lp.y * 0.62 - abs(lp.x) * 0.78, bronchus_t);
+    let wobble = (vnoise3(lp * 20.0) - 0.5) * 0.85;
+    let phase = axis_coord * 365.0 + wobble;
+    let s = 0.5 + 0.5 * sin(phase);
+    let ridge = pow(s, 0.45); // wide plump pearlescent C-cartilage bands with narrow delicate grooves
+    let fiber = vnoise3(vec3<f32>(lp.x * 64.0, lp.y * 18.0, lp.z * 64.0));
+    let height = ridge * 0.86 + fiber * 0.14;
+    return vec2<f32>(ridge, height);
+}
+
+fn perturb_normal_from_grad(N: vec3<f32>, grad: vec3<f32>, strength: f32) -> vec3<f32> {
+    let surf_grad = grad - N * dot(grad, N);
+    return normalize(N - surf_grad * strength);
 }
 
 @fragment
@@ -199,7 +327,8 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) is_front: bool) -> @location(0) v
     }
 
     let lid = i32(round(in.layer_id));
-    let mode = u.cam_pos.w;
+    let mode = floor(u.cam_pos.w + 0.1);
+    let light_bg = fract(u.cam_pos.w + 0.01) > 0.2;
     let pal = u.palette_info.x;
 
     var N = normalize(in.world_normal);
@@ -276,55 +405,177 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) is_front: bool) -> @location(0) v
         return vec4<f32>((col + vec3<f32>(0.14, 0.72, 0.88) * scan * 0.28) * (0.68 + 0.36 * fres + 0.28 * solid_t), alpha);
     }
 
-    // ── MODE 1: REALISTIC (Anatomical Studio PBR) ────────────────────────────
+    // ── MODE 1: REALISTIC (Photorealistic Biological Anatomy PBR) ────────────
     if (mode > 0.5) {
+        let lp = in.local_pos;
+        let wh = u.layer_and_slice.xyz;
+        let studio_boost = select(1.0, 1.16, light_bg);
+
         if (lid == 1) {
+            // Photorealistic Fleshy Lung Parenchyma:
+            // 3D secondary lobule network + venous/anthracotic mottling + interlobar fissure +
+            // 3D tangent-projected micro-bump + warm SSS wrap + wet pleural clearcoat!
+            let solid_t = smoothstep(0.32, 0.78, layer_op);
+            let p = lp * 10.0;
+
+            // Multi-scale biological pigmentation (taut satin pleura + delicate mottling)
+            let mottle_broad = fbm3(p * 0.82 + vec3<f32>(2.1, -1.3, 4.7));
+            let mottle_mid   = fbm3(p * 2.25 + vec3<f32>(-5.4, 3.2, 1.8));
+            let mottle_fine  = fbm3(p * 6.0  + vec3<f32>(7.2, -2.9, -3.1));
+            let lobule       = worley3(p * 4.2);
+            let septa_net    = 1.0 - smoothstep(0.015, 0.12, lobule.y); // hairline polygonal lobular borders
+            let capillary    = 1.0 - smoothstep(0.00, 0.065, abs(fbm3(p * 4.8) - 0.5));
+            let speck        = smoothstep(0.79, 0.94, vnoise3(p * 13.0)) * smoothstep(0.48, 0.78, mottle_mid);
+
+            // Razor-thin curved anatomical interlobar fissure crease
+            let df = lung_fissure_dist(lp, wh, in.side_sign);
+            let fissure_line = 1.0 - smoothstep(0.0010, 0.0052, df);
+            let fissure_ao   = 1.0 - smoothstep(0.0020, 0.022, df) * 0.22;
+
+            // Base fleshy parenchyma tones matching anatomical medical atlas photography
+            let flesh_light = vec3<f32>(0.94, 0.65, 0.61); // creamy salmon-peach highlight
+            let flesh_mid   = vec3<f32>(0.80, 0.39, 0.41); // classic pulmonary pink-rose
+            let flesh_deep  = vec3<f32>(0.48, 0.18, 0.21); // rich venous berry-maroon mottling
+            let carbon_tint = vec3<f32>(0.22, 0.13, 0.14); // subtle anthracotic septal flecks
+
+            var albedo = mix(flesh_deep, flesh_mid, smoothstep(0.22, 0.66, mottle_broad));
+            albedo = mix(albedo, flesh_light, smoothstep(0.44, 0.80, mottle_mid) * 0.64);
+            albedo = albedo * (0.92 + 0.16 * mottle_fine);
+            // Delicate lobular borders & fine subpleural capillary mottling
+            albedo = mix(albedo, flesh_deep * 0.84, septa_net * 0.20 + capillary * 0.18);
+            albedo = mix(albedo, carbon_tint, speck * 0.48);
+            // Hair-fine interlobar fissure seam
+            albedo = mix(albedo * fissure_ao, vec3<f32>(0.18, 0.07, 0.08), fissure_line * 0.68);
+
+            // Delicate 3D analytical surface-gradient bump (preserves taut smooth lung volume!)
+            let eps = 0.0038;
+            let h0 = lung_micro_height(lp, wh, in.side_sign);
+            let hx = lung_micro_height(lp + vec3<f32>(eps, 0.0, 0.0), wh, in.side_sign);
+            let hy = lung_micro_height(lp + vec3<f32>(0.0, eps, 0.0), wh, in.side_sign);
+            let hz = lung_micro_height(lp + vec3<f32>(0.0, 0.0, eps), wh, in.side_sign);
+            let grad = vec3<f32>(hx - h0, hy - h0, hz - h0) / eps;
+            let Nb = perturb_normal_from_grad(N, grad, 0.0085);
+
+            // Photographic studio 3-point lighting + warm biological subsurface scattering (SSS)
+            let b_ndotl_key  = max(dot(Nb, L_key), 0.0);
+            let b_wrap_key   = clamp((dot(Nb, L_key) + 0.42) / 1.42, 0.0, 1.0);
+            let b_ndotl_fill = max(dot(Nb, L_fill), 0.0);
+            let b_ndotv      = clamp(dot(Nb, V), 0.0, 1.0);
+            let b_fres       = pow(1.0 - b_ndotv, 2.5);
+
+            // Warm ruby-orange terminator scattering (form shadows roll smoothly into deep rose)
+            let sss_band = pow(clamp(1.0 - abs(dot(Nb, L_key)), 0.0, 1.0), 2.2) * (0.40 + 0.60 * b_wrap_key);
+            let sss_rim  = pow(1.0 - b_ndotv, 3.0) * (0.35 + 0.65 * max(dot(Nb, L_rim), 0.0));
+            let sss_col  = vec3<f32>(0.85, 0.24, 0.22) * (sss_band * 0.20 + sss_rim * 0.16);
+
+            // Dual-lobe wet serous pleural specular (soft vertical softbox sheen + fine moist glint)
+            let spec_soft = pow(max(dot(Nb, H_key), 0.0), 16.0);
+            let spec_wet  = pow(max(dot(Nb, H_key), 0.0), 82.0);
+            let wet_mask  = (0.58 + 0.42 * smoothstep(0.30, 0.72, mottle_fine)) * (1.0 - fissure_line * 0.85);
+
+            let hemi_lo = select(vec3<f32>(0.20, 0.11, 0.13), vec3<f32>(0.34, 0.22, 0.24), light_bg);
+            let hemi_hi = select(vec3<f32>(0.46, 0.40, 0.42), vec3<f32>(0.62, 0.58, 0.60), light_bg);
+            let hemi_l  = mix(hemi_lo, hemi_hi, Nb.y * 0.5 + 0.5);
+
+            let lit = albedo * (hemi_l
+                + vec3<f32>(1.08, 1.02, 0.98) * (b_wrap_key * 0.56 + b_ndotl_key * 0.58)
+                + vec3<f32>(0.76, 0.78, 0.84) * b_ndotl_fill * 0.30) * studio_boost
+                + sss_col
+                + vec3<f32>(1.00, 0.90, 0.88) * spec_soft * 0.18 * wet_mask
+                + vec3<f32>(1.00, 0.98, 0.97) * spec_wet * 0.42 * wet_mask
+                + vec3<f32>(0.96, 0.78, 0.78) * b_fres * select(0.16, 0.07, light_bg);
+
+            let solid_col = aces_tonemap(lit);
             let fres = pow(1.0 - ndotv, 2.2);
-            let solid_t = smoothstep(0.45, 0.98, layer_op);
-            let glass_col = mix(vec3<f32>(0.58, 0.66, 0.76), vec3<f32>(0.88, 0.93, 0.98), fres);
-            let lung_albedo = vec3<f32>(0.76, 0.62, 0.64);
-            let hemi_l = mix(vec3<f32>(0.24, 0.25, 0.28), vec3<f32>(0.48, 0.50, 0.54), N.y * 0.5 + 0.5);
-            let solid_col = aces_tonemap(
-                lung_albedo * (hemi_l + vec3<f32>(1.08, 1.02, 0.96) * diff_key * 0.92 + vec3<f32>(0.62, 0.72, 0.88) * diff_fill * 0.38)
-                + vec3<f32>(1.0, 0.98, 0.96) * spec_36 * 0.26
-                + vec3<f32>(0.82, 0.88, 0.96) * rim_top * 0.28
-            );
+            let glass_col = mix(vec3<f32>(0.76, 0.48, 0.52), vec3<f32>(0.96, 0.82, 0.84), fres);
             let col = mix(glass_col, solid_col, solid_t);
-            let glass_a = (0.04 + 0.56 * fres) * layer_op * 0.58;
+            let glass_a = (0.06 + 0.58 * fres) * layer_op * 0.72;
             let a = clamp(mix(glass_a, 1.0, solid_t), 0.0, 1.0);
             return vec4<f32>(col, a);
         }
-        var albedo = vec3<f32>(0.88, 0.84, 0.76);
-        var spec_str = 0.30;
-        if (lid == 2) {
-            albedo = select(
-                select(vec3<f32>(0.84, 0.24, 0.32), vec3<f32>(0.10, 0.72, 0.52), pal > 0.5),
-                vec3<f32>(0.18, 0.70, 0.78),
-                pal > 1.5
+
+        if (lid == 3) {
+            // Photorealistic Trachea & Main Bronchi: delicate pale-peach C-cartilage rings
+            // + soft warm-rose annular grooves driven primarily by 3D ring bump & AO!
+            let r0 = trachea_ring_eval(lp);
+            let ridge = r0.x;
+            let eps = 0.0022;
+            let rx = trachea_ring_eval(lp + vec3<f32>(eps, 0.0, 0.0)).y;
+            let ry = trachea_ring_eval(lp + vec3<f32>(0.0, eps, 0.0)).y;
+            let rz = trachea_ring_eval(lp + vec3<f32>(0.0, 0.0, eps)).y;
+            let grad = vec3<f32>(rx - r0.y, ry - r0.y, rz - r0.y) / eps;
+            let Nb = perturb_normal_from_grad(N, grad, 0.014);
+
+            let mott = fbm3(lp * 20.0);
+            let cart_col  = vec3<f32>(0.95, 0.77, 0.73); // soft pearlescent-peach cartilage ring
+            let groove_c  = vec3<f32>(0.78, 0.47, 0.47); // delicate warm-rose annular groove (photo-natural)
+            let albedo = mix(groove_c, cart_col, smoothstep(0.12, 0.78, ridge))
+                * (0.93 + 0.14 * mott);
+
+            let b_wrap = clamp((dot(Nb, L_key) + 0.48) / 1.48, 0.0, 1.0);
+            let b_diff = max(dot(Nb, L_key), 0.0);
+            let b_fill = max(dot(Nb, L_fill), 0.0);
+            let b_spec = pow(max(dot(Nb, H_key), 0.0), 42.0);
+            let b_ao   = 0.84 + 0.16 * ridge;
+            let hemi_t = mix(
+                select(vec3<f32>(0.24, 0.15, 0.17), vec3<f32>(0.42, 0.30, 0.32), light_bg),
+                select(vec3<f32>(0.50, 0.44, 0.46), vec3<f32>(0.70, 0.64, 0.66), light_bg),
+                Nb.y * 0.5 + 0.5
             );
-            spec_str = 0.44;
-        } else if (lid == 3) {
-            albedo = vec3<f32>(0.90, 0.87, 0.81);
-            spec_str = 0.28;
+            let lit = albedo * b_ao * (hemi_t
+                + vec3<f32>(1.06, 1.01, 0.98) * (b_wrap * 0.52 + b_diff * 0.50)
+                + vec3<f32>(0.80, 0.82, 0.88) * b_fill * 0.32) * studio_boost
+                + vec3<f32>(1.00, 0.94, 0.92) * b_spec * (0.16 + 0.26 * ridge)
+                + vec3<f32>(0.88, 0.34, 0.32) * pow(1.0 - clamp(dot(Nb, V), 0.0, 1.0), 2.8) * 0.12;
+            let solid_a = smoothstep(0.0, 0.12, layer_op);
+            return vec4<f32>(aces_tonemap(lit), solid_a);
+        }
+
+        // Remaining Realistic PBR Organs (Vessels, Heart, Bone, Nodules) with subtle 3D organic grain
+        let grain = fbm3(lp * 14.0);
+        var albedo = vec3<f32>(0.88, 0.84, 0.76);
+        var spec_str = 0.34;
+        var spec_pow = 36.0;
+        if (lid == 2) {
+            // Pulmonary Vessels: rich wet vascular ruby-coral
+            albedo = select(
+                select(vec3<f32>(0.78, 0.18, 0.24), vec3<f32>(0.10, 0.70, 0.50), pal > 0.5),
+                vec3<f32>(0.16, 0.66, 0.76),
+                pal > 1.5
+            ) * (0.86 + 0.24 * grain);
+            spec_str = 0.52;
+            spec_pow = 54.0;
         } else if (lid == 4) {
-            albedo = select(vec3<f32>(0.56, 0.20, 0.34), vec3<f32>(0.74, 0.22, 0.26), pal > 0.5);
-            spec_str = 0.36;
+            // Heart & Great Vessels: glossy crimson myocardium with faint epicardial fat marbling
+            let fat = smoothstep(0.64, 0.84, fbm3(lp * 8.5));
+            let myo = vec3<f32>(0.62, 0.15, 0.19) * (0.85 + 0.26 * grain);
+            albedo = mix(myo, vec3<f32>(0.88, 0.66, 0.44), fat * 0.36);
+            spec_str = 0.56;
+            spec_pow = 64.0;
         } else if (lid == 5) {
-            albedo = vec3<f32>(0.90, 0.86, 0.78);
-            spec_str = 0.26;
+            // Thoracic Skeleton: realistic warm cortical ivory bone
+            albedo = mix(vec3<f32>(0.80, 0.74, 0.64), vec3<f32>(0.93, 0.89, 0.81), grain);
+            spec_str = 0.24;
+            spec_pow = 28.0;
         } else if (lid == 6) {
             albedo = select(
                 select(vec3<f32>(0.08, 0.88, 0.56), vec3<f32>(0.96, 0.30, 0.44), pal > 0.5),
                 vec3<f32>(0.98, 0.72, 0.14),
                 pal > 1.5
             );
-            spec_str = 0.52;
+            spec_str = 0.56;
+            spec_pow = 48.0;
         }
-        let hemi = mix(vec3<f32>(0.18, 0.20, 0.24), vec3<f32>(0.42, 0.45, 0.50), N.y * 0.5 + 0.5);
-        let lit = albedo * (hemi + vec3<f32>(1.08, 1.02, 0.96) * diff_key * 0.90
-            + vec3<f32>(0.62, 0.72, 0.88) * diff_fill * 0.34)
-            + vec3<f32>(1.0, 0.98, 0.94) * spec_36 * spec_str
-            + vec3<f32>(0.75, 0.84, 0.96) * rim_top * 0.22;
+        let hemi = mix(
+            select(vec3<f32>(0.20, 0.20, 0.24), vec3<f32>(0.38, 0.38, 0.42), light_bg),
+            select(vec3<f32>(0.44, 0.46, 0.50), vec3<f32>(0.66, 0.66, 0.70), light_bg),
+            N.y * 0.5 + 0.5
+        );
+        let spec_v = pow(max(dot(N, H_key), 0.0), spec_pow);
+        let lit = albedo * (hemi + vec3<f32>(1.08, 1.02, 0.96) * (wrap_key * 0.45 + diff_key * 0.62)
+            + vec3<f32>(0.72, 0.78, 0.88) * diff_fill * 0.36) * studio_boost
+            + vec3<f32>(1.0, 0.98, 0.94) * spec_v * spec_str
+            + vec3<f32>(0.85, 0.86, 0.92) * rim_top * select(0.22, 0.10, light_bg);
         let solid_a = smoothstep(0.0, 0.12, layer_op);
         return vec4<f32>(aces_tonemap(lit), solid_a);
     }

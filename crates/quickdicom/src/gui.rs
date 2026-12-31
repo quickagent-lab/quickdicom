@@ -67,6 +67,7 @@ pub enum InspectorTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerQuickPreset {
     FullThorax,
+    LungsAndAirways,
     VesselsAndNodules,
     AirwaysAndVessels,
     SkeletonOnly,
@@ -111,6 +112,7 @@ pub enum Msg {
     PickNiftiMask,
     NiftiMaskPicked(Option<PathBuf>),
     SetVisualMode(VolumeVisualMode),
+    ToggleLightBackdrop,
     SetColorPalette(AnatomyColorPalette),
     SetExplodeFactor(f32),
     ToggleSlicePlanes,
@@ -812,6 +814,18 @@ impl ViewerApp {
                     LayerQuickPreset::FullThorax => {
                         self.params_3d.layers.show_all();
                         self.params_3d.explode_factor = 0.0;
+                        self.params_3d.light_backdrop = false;
+                        self.show_callouts = true;
+                        self.show_3d_crosshair = true;
+                    }
+                    LayerQuickPreset::LungsAndAirways => {
+                        self.params_3d.layers.visible = [true, false, true, false, false, false];
+                        self.params_3d.layers.opacity = [1.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+                        self.params_3d.visual_mode = VolumeVisualMode::Realistic;
+                        self.params_3d.light_backdrop = true;
+                        self.show_callouts = false;
+                        self.show_3d_crosshair = false;
+                        self.status = "已切换为「生物写实图谱：肺叶+气道」（可点底部 3D 准星/标注叠加结节）".into();
                     }
                     LayerQuickPreset::VesselsAndNodules => {
                         self.params_3d.layers.visible = [true, true, false, false, false, true];
@@ -988,6 +1002,15 @@ impl ViewerApp {
             Msg::SetVisualMode(mode) => {
                 self.params_3d.visual_mode = mode;
                 self.status = format!("3D 视觉模式已切换为「{}」", mode.label_cn());
+                self.revision_3d = self.revision_3d.wrapping_add(1);
+            }
+            Msg::ToggleLightBackdrop => {
+                self.params_3d.light_backdrop = !self.params_3d.light_backdrop;
+                self.status = if self.params_3d.light_backdrop {
+                    "3D 背景已切换为「纯白医学图谱棚拍」".into()
+                } else {
+                    "3D 背景已切换为「暗黑手术室工作台」".into()
+                };
                 self.revision_3d = self.revision_3d.wrapping_add(1);
             }
             Msg::SetColorPalette(palette) => {
@@ -2119,6 +2142,11 @@ impl ViewerApp {
                 center_capsule,
                 space::horizontal(),
                 icon_pill_btn(
+                    if self.params_3d.light_backdrop { "白底" } else { "暗底" },
+                    Msg::ToggleLightBackdrop,
+                    self.params_3d.light_backdrop,
+                ),
+                icon_pill_btn(
                     if self.params_3d.camera.orthographic { "正交" } else { "透视" },
                     Msg::ToggleOrtho,
                     false,
@@ -2583,6 +2611,30 @@ pub fn capture_headless_ui_screenshot(
             app.params_3d.solo_layer = Some(4);
             app.params_3d.layers.opacity[4] = 1.0;
             app.expanded_layer_groups.insert(4);
+        }
+        "realistic_atlas" => {
+            app.inspector_tab = InspectorTab::Layers;
+            app.params_3d.visual_mode = VolumeVisualMode::Realistic;
+            app.params_3d.light_backdrop = true;
+            app.params_3d.layers.visible = [true, false, true, false, false, false];
+            app.params_3d.layers.opacity = [1.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+            app.show_callouts = false;
+            app.show_3d_crosshair = false;
+            app.params_3d.camera.yaw_deg = -3.0;
+            app.params_3d.camera.pitch_deg = 2.0;
+            app.params_3d.camera.distance = 1.38;
+        }
+        "realistic_dark" => {
+            app.inspector_tab = InspectorTab::Layers;
+            app.params_3d.visual_mode = VolumeVisualMode::Realistic;
+            app.params_3d.light_backdrop = false;
+            app.params_3d.layers.visible = [true, false, true, false, false, false];
+            app.params_3d.layers.opacity = [1.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+            app.show_callouts = false;
+            app.show_3d_crosshair = false;
+            app.params_3d.camera.yaw_deg = -3.0;
+            app.params_3d.camera.pitch_deg = 2.0;
+            app.params_3d.camera.distance = 1.38;
         }
         "nebula" => {
             app.inspector_tab = InspectorTab::Findings;

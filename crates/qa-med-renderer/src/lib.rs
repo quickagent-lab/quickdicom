@@ -156,6 +156,8 @@ impl AnatomyColorPalette {
 pub struct VolumeRenderParams {
     pub camera: Camera3D,
     pub visual_mode: VolumeVisualMode,
+    /// When `true`, renders a high-key pure-white medical atlas studio backdrop & soft studio wrap lighting.
+    pub light_backdrop: bool,
     pub palette: AnatomyColorPalette,
     pub preset: Volume3dPreset,
     pub layers: LayerControls,
@@ -259,6 +261,7 @@ impl Default for VolumeRenderParams {
         Self {
             camera: cam,
             visual_mode: VolumeVisualMode::XRay,
+            light_backdrop: false,
             palette: AnatomyColorPalette::ClinicalCoral,
             preset: Volume3dPreset::Bone,
             layers: LayerControls::default(),
